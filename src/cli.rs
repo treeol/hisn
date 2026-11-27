@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+use crate::limits::{CliLimits, validate_cli_limits};
+
 #[derive(Debug, Parser)]
 #[command(
     name = "hisn",
@@ -22,7 +24,9 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Run a command inside a new sandbox session.
-    Run(RunArgs),
+    /// Boxed: `RunArgs` grew with the 0.7.0 limits flags past
+    /// clippy's large-variant threshold.
+    Run(Box<RunArgs>),
     /// Add a host path to a running session (supervisor-side mount).
     Grant(GrantArgs),
     /// Remove a previously granted path from a running session.
@@ -177,6 +181,22 @@ pub struct RunArgs {
     /// not appear in `/proc/<pid>/cmdline` (0.4.1). Repeatable.
     #[arg(long = "env-file", value_name = "PATH")]
     pub env_files: Vec<PathBuf>,
+    /// Session cgroup limits (0.7.0): memory size (`<digits>K|M|G`,
+    /// minimum 64M). Wins over the profile's `[limits] memory`.
+    /// A session that cannot apply the requested limits does not
+    /// start (exit 125, `E_LIMITS_UNAVAILABLE`).
+    #[arg(long, value_name = "SIZE")]
+    pub memory: Option<String>,
+    /// Session cgroup limits (0.7.0): CPU count as a float
+    /// (`0.01..1024`), written as `cpu.max "<quota> 100000"`.
+    /// Wins over the profile's `[limits] cpus`.
+    #[arg(long, value_name = "CPUS")]
+    pub cpus: Option<f64>,
+    /// Session cgroup limits (0.7.0): maximum number of processes
+    /// in the session cgroup (minimum 16). Wins over the profile's
+    /// `[limits] pids`.
+    #[arg(long, value_name = "PIDS")]
+    pub pids: Option<u64>,
     /// Start the session without a command: PID 1 only reaps, and the
     /// session lives until `hisn kill` / SIGTERM. Use `hisn exec` to run things in it.
     #[arg(long)]
@@ -227,6 +247,16 @@ impl RunArgs {
             && !p.starts_with('/')
         {
             return Err("--ssh-agent-socket must be an absolute path".to_string());
+        }
+        // 0.7.0: `run --memory/--cpus/--pids` use the same grammar
+        // and bounds as the profile `[limits]` keys (plan §5).
+        let cli = CliLimits {
+            memory: self.memory.clone(),
+            cpus: self.cpus,
+            pids: self.pids,
+        };
+        if let Some(first) = validate_cli_limits(&cli).into_iter().next() {
+            return Err(first);
         }
         Ok(())
     }

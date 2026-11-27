@@ -3234,6 +3234,7 @@ fn compute_risk_from_cli(args: &RunArgs) -> Result<Vec<profile::RiskEntry>> {
             forwards: Vec::new(),
             host_services: Vec::new(),
             docker: None,
+            limits: None,
         };
         Ok(profile::compute_risks(&synth))
     } else {
@@ -6499,6 +6500,9 @@ mod tests {
             env: vec![],
             env_files: vec![],
             workspace: None,
+            memory: None,
+            cpus: None,
+            pids: None,
         };
         let p = prepare(&args, 1000).unwrap();
         assert_eq!(p.policy.cwd, cwd);

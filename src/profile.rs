@@ -13,6 +13,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::limits::{LimitsConfig, validate_limits_config};
 use crate::policy::{Overrides, Policy, ResolvedPolicy};
 
 pub const PROFILE_VERSION: &str = "hisn-profile/v1";
@@ -122,6 +123,11 @@ pub struct Profile {
     /// Docker access tier (0.3 §18: T2 socket only).
     #[serde(default)]
     pub docker: Option<Docker>,
+    /// Session cgroup limits (0.7.0): `[limits]` table. Validated
+    /// in `surface_errors_into` like the other surface tables;
+    /// an empty table is an error there (same style as `[rootfs]`).
+    #[serde(default, rename = "limits")]
+    pub limits: Option<LimitsConfig>,
 }
 
 impl Profile {
@@ -268,6 +274,13 @@ impl Profile {
     }
 
     fn surface_errors_into(&self, push: &mut impl FnMut(String)) {
+        // [limits] (0.7.0): validated here so both the text path
+        // and `profile validate --json` cover it (plan §5).
+        if let Some(limits) = &self.limits {
+            for e in validate_limits_config(limits) {
+                push(e);
+            }
+        }
         if let Some(ssh) = &self.ssh {
             // 0.6.7: a caller-provided agent socket only makes sense for
             // the proxy it feeds; a `socket` with `agent = false` is the
@@ -1222,6 +1235,7 @@ pub fn explain(spec: Option<&str>) -> Result<Value> {
             forwards: Vec::new(),
             host_services: Vec::new(),
             docker: None,
+            limits: None,
         },
     };
     let risks = compute_risks(&profile);
@@ -1241,7 +1255,7 @@ pub fn explain(spec: Option<&str>) -> Result<Value> {
     // command can kill the service, unlink its socket, and bind a
     // replacement — a host-side client connecting to the socket path would
     // then reach the attacker's process (P29).
-    let notes: Vec<String> = profile
+    let mut notes: Vec<String> = profile
         .services
         .iter()
         .filter_map(|s| {
@@ -1253,6 +1267,15 @@ pub fn explain(spec: Option<&str>) -> Result<Value> {
             })
         })
         .collect();
+    // [limits] (0.7.0): one note naming the effective limits, so
+    // `profile explain` covers the new keys (plan §5). Additive
+    // string in the existing `notes` array — no schema change.
+    if let Some(limits) = &profile.limits {
+        notes.push(format!(
+            "limits: memory={:?} swap={:?} cpus={:?} pids={:?} (fail-closed: a session that cannot apply these does not start)",
+            limits.memory, limits.swap, limits.cpus, limits.pids
+        ));
+    }
     Ok(json!({
         "schema": "hisn-profile-explain/v1",
         "version": profile.version,

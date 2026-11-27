@@ -17,6 +17,7 @@ pub mod init;
 pub mod journal;
 pub mod landlock;
 pub mod lifecycle;
+pub mod limits;
 pub mod mounts;
 pub mod notif;
 pub mod policy;

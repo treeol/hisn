@@ -1435,7 +1435,17 @@ fn stop_finish(json: bool, session: &str, outcome: &str, msg: &str, exit: u8) ->
 fn json_errors(json: bool, code: &str, r: Result<ExitCode>) -> Result<ExitCode> {
     match r {
         Err(e) if json => {
-            eprintln!("{}", error_object(code, &format!("{e:#}")));
+            // 0.7.0: a refusal that names E_LIMITS_UNAVAILABLE keeps
+            // that code in the error object (plan §3), instead of
+            // the generic run code. Exit is 125 either way
+            // (EXIT_INTERNAL, via main()).
+            let msg = format!("{e:#}");
+            let code = if msg.starts_with("E_LIMITS_UNAVAILABLE") {
+                "E_LIMITS_UNAVAILABLE"
+            } else {
+                code
+            };
+            eprintln!("{}", error_object(code, &msg));
             Ok(ExitCode::from(EXIT_INTERNAL))
         }
         other => other,

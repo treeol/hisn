@@ -1281,7 +1281,9 @@ pub fn explain(spec: Option<&str>) -> Result<Value> {
                 "limits: memory={} swap={} cpus={} pids={} (fail-closed: a session that cannot apply these does not start)",
                 e.memory_bytes.map_or_else(|| "unset".to_string(), |b| format!("{b}B")),
                 e.swap_bytes.map_or_else(|| "unset".to_string(), |b| format!("{b}B")),
-                e.cpu_quota.map_or_else(|| "unset".to_string(), |q| format!("{q}us")),
+                // cpu.max quota per 100000us period, e.g. 50000us = 0.5 cpus.
+                e.cpu_quota
+                    .map_or_else(|| "unset".to_string(), |q| format!("{q}/100000us")),
                 e.pids.map_or_else(|| "unset".to_string(), |p| p.to_string()),
             )),
             Err(why) => notes.push(format!(
@@ -1539,9 +1541,11 @@ mod tests {
     }
 
     #[test]
-    fn validate_json_limits_value_carries_path() {
-        // A bad `[limits]` value must map to its dotted key path
-        // with E_PROFILE_VALUE (plan §5).
+    fn validate_json_limits_value_is_reported() {
+        // A bad `[limits]` value must appear in validate --json
+        // with E_PROFILE_VALUE and a message naming the key.
+        // `path` is None (surface errors are plain strings, like
+        // every other surface table — see plan §10 O8).
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("p.toml");
         fs::write(
@@ -1633,6 +1637,48 @@ mod tests {
         assert_eq!(v["ok"], true);
         assert_eq!(v["errors"].as_array().unwrap().len(), 0);
         assert_eq!(v["warnings"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn explain_shows_effective_limits() {
+        // Gate B1 re-check finding 8: `profile explain` shows the
+        // *effective* limits (memory-only ⇒ swap 0B, cpus as a
+        // quota/period fraction), and no note without [limits].
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("lim.toml");
+        fs::write(
+            &p,
+            "version = \"hisn-profile/v1\"\n[policy]\nversion = \"hisn-policy/v1\"\n[limits]\nmemory = \"512M\"\ncpus = 0.5\npids = 64\n",
+        )
+        .unwrap();
+        // explain() takes a profile *spec* resolved via
+        // resolve_profile_path; a path spec is used directly.
+        let v = explain(Some(&p.to_string_lossy())).unwrap();
+        let notes = v["notes"].as_array().unwrap();
+        let note = notes
+            .iter()
+            .find(|n| n.as_str().unwrap_or("").starts_with("limits:"))
+            .unwrap_or_else(|| panic!("no limits note: {notes:?}"));
+        let note = note.as_str().unwrap();
+        assert!(note.contains("memory=536870912B"), "{note}");
+        assert!(note.contains("swap=0B"), "{note}");
+        assert!(note.contains("cpus=50000/100000us"), "{note}");
+        assert!(note.contains("pids=64"), "{note}");
+
+        let p2 = dir.path().join("plain.toml");
+        fs::write(
+            &p2,
+            "version = \"hisn-profile/v1\"\n[policy]\nversion = \"hisn-policy/v1\"\n",
+        )
+        .unwrap();
+        let v = explain(Some(&p2.to_string_lossy())).unwrap();
+        let notes = v["notes"].as_array().unwrap();
+        assert!(
+            !notes
+                .iter()
+                .any(|n| n.as_str().unwrap_or("").starts_with("limits:")),
+            "{notes:?}"
+        );
     }
 
     #[test]

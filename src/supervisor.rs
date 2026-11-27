@@ -3166,17 +3166,31 @@ pub fn prepare(args: &RunArgs, uid: u32) -> Result<Prepared> {
     // (plan §5). CLI wins per key. Until Block 2 applies limits
     // to cgroups, a requested limit fails closed here (exit 125,
     // E_LIMITS_UNAVAILABLE) — never silently run unlimited.
+    // A merge error is a *validation* failure, not unavailability
+    // (unreachable through the normal path: Profiles load with
+    // surface validation and check_command validates the flags
+    // first — but it must not be mislabelled if it ever fires).
+    //
+    // Empty-table belt-and-braces: `merge_limits` on a
+    // Some(default) config returns Limits::none(), so an empty
+    // `[limits]` would slip past is_requested(). Today
+    // ProfileDoc::load() (Profile::load, with surface validation)
+    // rejects it first, but prepare() must not depend on that
+    // ordering alone — re-check here, before the merge.
+    if let Some(cfg) = &limits_cfg
+        && cfg.is_empty()
+    {
+        return Err(anyhow!(
+            "[limits]: must set at least one of memory, swap, cpus, pids"
+        ));
+    }
     let cli_limits = crate::limits::CliLimits {
         memory: args.memory.clone(),
         cpus: args.cpus,
         pids: args.pids,
     };
-    let limits = crate::limits::merge_limits(limits_cfg.as_ref(), &cli_limits).map_err(|why| {
-        anyhow!(
-            "{}: invalid limits ({why})",
-            crate::limits::E_LIMITS_UNAVAILABLE
-        )
-    })?;
+    let limits = crate::limits::merge_limits(limits_cfg.as_ref(), &cli_limits)
+        .map_err(|why| anyhow!("invalid limits ({why})"))?;
     if limits.is_requested() {
         return Err(anyhow!(
             "{}: session limits are requested but cannot be applied by this build",
@@ -6502,6 +6516,87 @@ mod tests {
         assert_eq!(r.runtime_roots, vec![PathBuf::from("/run/user/1000/hisn")]);
         // the plain-directory grantable prefix is not a *mount*
         assert!(!r.static_mounts.contains(&PathBuf::from("/data/shared")));
+    }
+
+    #[test]
+    fn prepare_refuses_profile_limits_fail_closed() {
+        // Gate B1 re-check finding 2/5: profile-only `[limits]`
+        // (no CLI flags) must be refused by prepare(), and a
+        // profile without `[limits]` yields Limits::none().
+        let d = tempfile::tempdir().unwrap();
+        let cwd = fs::canonicalize(d.path()).unwrap();
+        let mk_args = |profile: Option<String>, memory: Option<String>| RunArgs {
+            policy: None,
+            profile,
+            cwd: Some(cwd.clone()),
+            session_id: None,
+            name: None,
+            network: None,
+            allow_host_abstract_sockets: false,
+            ssh_agent_socket: None,
+            quiet_risk: false,
+            home_persist: None,
+            rootfs_path: None,
+            grants: vec![],
+            detach: false,
+            json: false,
+            ready_fd: None,
+            command: vec!["true".into()],
+            env: vec![],
+            env_files: vec![],
+            workspace: None,
+            memory,
+            cpus: None,
+            pids: None,
+        };
+        // Profile with [limits]: refused with E_LIMITS_UNAVAILABLE.
+        let p = d.path().join("lim.toml");
+        fs::write(
+            &p,
+            "version = \"hisn-profile/v1\"\n[policy]\nversion = \"hisn-policy/v1\"\n[limits]\nmemory = \"512M\"\n",
+        )
+        .unwrap();
+        let e = match prepare(&mk_args(Some(p.to_string_lossy().into_owned()), None), 1000) {
+            Ok(_) => panic!("profile limits must be refused"),
+            Err(e) => e,
+        };
+        assert!(
+            format!("{e:#}").starts_with("E_LIMITS_UNAVAILABLE"),
+            "{e:#}"
+        );
+        // CLI-only limits: same refusal.
+        let e = match prepare(&mk_args(None, Some("512M".into())), 1000) {
+            Ok(_) => panic!("CLI limits must be refused"),
+            Err(e) => e,
+        };
+        assert!(
+            format!("{e:#}").starts_with("E_LIMITS_UNAVAILABLE"),
+            "{e:#}"
+        );
+        // No limits anywhere: Limits::none().
+        let p2 = d.path().join("plain.toml");
+        fs::write(
+            &p2,
+            "version = \"hisn-profile/v1\"\n[policy]\nversion = \"hisn-policy/v1\"\n",
+        )
+        .unwrap();
+        let pr = prepare(
+            &mk_args(Some(p2.to_string_lossy().into_owned()), None),
+            1000,
+        )
+        .unwrap();
+        assert_eq!(pr.limits, crate::limits::Limits::none());
+        // Empty [limits] in a profile: ProfileDoc::load rejects it
+        // at surface validation before prepare() — assert that the
+        // load itself fails (the run path cannot see an empty
+        // table), which is what makes the bypass unreachable.
+        let p3 = d.path().join("empty.toml");
+        fs::write(
+            &p3,
+            "version = \"hisn-profile/v1\"\n[policy]\nversion = \"hisn-policy/v1\"\n[limits]\n",
+        )
+        .unwrap();
+        assert!(crate::profile::Profile::load(&p3).is_err());
     }
 
     #[test]

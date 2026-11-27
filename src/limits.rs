@@ -499,10 +499,13 @@ mod tests {
 
     #[test]
     fn checked_mul_overflow_is_an_error() {
-        // Parses as u64, overflows on multiply: exercises checked_mul
-        // (the 20-nines case fails at parse, before the multiply).
-        assert_eq!(parse_memory("20000000000G"), None);
-        assert_eq!(parse_swap("18446744073709551615K"), None);
+        // Parses as u64, overflows on multiply: `parse_size` is
+        // uncapped, so a wrapping multiply would be *detectable*
+        // here (whereas the capped wrappers would still return
+        // None from the range check). The 20-nines case fails at
+        // parse, before the multiply.
+        assert_eq!(parse_size("20000000000G"), None);
+        assert_eq!(parse_size("18446744073709551615K"), None);
         // Valid by grammar but above the 1 TiB cap.
         assert_eq!(parse_swap("1024G"), Some(1 << 40));
         assert_eq!(parse_swap("1025G"), None);

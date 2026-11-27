@@ -893,16 +893,15 @@ pub unsafe fn clone3_into_cgroup(cgroup_fd: RawFd) -> io::Result<libc::pid_t> {
 
 /// True iff `e` is one of the errnos that permit the self-move
 /// fallback after a failed [`clone3_into_cgroup`]: `ENOSYS`
-/// (syscall absent, kernel < 5.7), `EINVAL` (`CLONE_INTO_CGROUP`
-/// unsupported), or `EPERM` (the caller cannot write the
-/// target's `cgroup.procs` — e.g. a seccomp filter that denies
-/// the syscall outright, or a target outside the caller's
-/// delegated domain). Any other errno must fail closed, never
-/// fall back (plan §3).
+/// (syscall absent, kernel < 5.7) or `EINVAL`
+/// (`CLONE_INTO_CGROUP` unsupported). Any other errno,
+/// including `EPERM` (a target outside the caller's delegated
+/// domain — where C's self-move write would fail anyway), must
+/// fail closed, never fall back (plan §3).
 pub fn clone3_fallback_allowed(e: &io::Error) -> bool {
     matches!(
         e.raw_os_error(),
-        Some(code) if code == libc::ENOSYS || code == libc::EINVAL || code == libc::EPERM
+        Some(code) if code == libc::ENOSYS || code == libc::EINVAL
     )
 }
 

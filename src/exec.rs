@@ -410,6 +410,10 @@ pub struct Spawned {
     pub status: OwnedFd,
     /// Status lines that arrived together with `P` (already buffered).
     pub pending: Lines,
+    /// 0.7.0 Gate B2: the placement path the helper actually
+    /// used (`clone3`/`self-move`/`none`), for the truthful
+    /// `spawn_path` correction in `limits/applied`.
+    pub spawn_path: Option<String>,
 }
 
 /// Supervisor-side handle on the exec helper `E`.
@@ -470,9 +474,10 @@ impl ExecClient {
                 pid,
                 status: mine,
                 pending,
+                spawn_path: cpid.1,
             }),
             Err(e) => {
-                self.tear_down(cpid, mine);
+                self.tear_down(cpid.0, mine);
                 Err(e)
             }
         }
@@ -482,8 +487,9 @@ impl ExecClient {
     /// lock is held for the whole exchange: the reply is correlated by a
     /// request id, and on any ambiguity (timeout, EOF, garbage) the channel
     /// is *poisoned* (`None`) so no later exec can misread a stale reply.
-    /// Returns the pid of the `C` it forked.
-    fn hand_over(&self, body: &[u8], fds: &[RawFd]) -> Result<i32, SpawnError> {
+    /// Returns the pid of the `C` it forked, plus the placement path
+    /// the helper reports (`clone3`/`self-move`/`none`).
+    fn hand_over(&self, body: &[u8], fds: &[RawFd]) -> Result<(i32, Option<String>), SpawnError> {
         let mut guard = self.chan.lock().expect("exec channel");
         let internal = |m: String| SpawnError::Internal(m);
         let Some(ch) = guard.as_ref() else {
@@ -528,12 +534,20 @@ impl ExecClient {
         // helper used (`clone3`/`self-move`/`none`); only the pid
         // is parsed here (spawn_path is recorded by the
         // supervisor from its own first-spawn probe, plan §4).
+        //
+        // 0.7.0 Gate B2: spawn_path is now ALSO surfaced in
+        // `Spawned.spawn_path` so the supervisor can append a
+        // truthful correction if `clone3` was recorded but the
+        // helper fell back to self-move.
         match rest.split_once(' ') {
             Some((their_id, cpid)) if their_id.trim() == id.to_string() => {
-                let pid_str = cpid.split_whitespace().next().unwrap_or("");
-                pid_str
+                let mut it = cpid.split_whitespace();
+                let pid_str = it.next().unwrap_or("");
+                let pid = pid_str
                     .parse()
-                    .map_err(|_| internal(format!("bad helper reply {reply:?}")))
+                    .map_err(|_| internal(format!("bad helper reply {reply:?}")))?;
+                let path = it.next().map(str::to_owned);
+                Ok((pid, path))
             }
             _ => {
                 *guard = None;
@@ -879,7 +893,13 @@ fn spawn_child(
                 if pid == 0 {
                     child_c(ctx, spec, fds, true);
                 }
-                return (pid, if pid == 0 { None } else { Some("self-move") });
+                // 0.7.0 Gate B2: a failed fork is not a self-move
+                // (the old code returned Some("self-move") for
+                // pid == -1 and poisoned spawn_path).
+                if pid < 0 {
+                    return (-1, None);
+                }
+                return (pid, Some("self-move"));
             }
             Err(_) => return (-1, None),
         }

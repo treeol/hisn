@@ -590,6 +590,19 @@ impl Journal {
         );
     }
 
+    /// 0.7.0 (plan §4): the setter for the truthful `spawn_path`
+    /// (Gate B2): when the first exec reveals the helper actually
+    /// fell back to self-move while the record said clone3, a
+    /// correction record is appended.
+    pub fn limits_applied_corrected(
+        &self,
+        spawn_path: &str,
+        unit: &str,
+        limits: &crate::limits::Limits,
+    ) {
+        self.limits_applied(limits, unit, spawn_path);
+    }
+
     /// 0.7.0 (plan §4): one `limits/unavailable` record on the
     /// fail-closed path (post-`prepare()` only; pre-`prepare()`
     /// failures have no session dir and no journal). Best-effort.
@@ -1858,10 +1871,29 @@ fn summary_for(rec: &JournalRecord) -> String {
             d.get("step").and_then(|v| v.as_str()).unwrap_or("?"),
             d.get("detail").and_then(|v| v.as_str()).unwrap_or("")
         )),
-        "limits/oom" | "limits/pids-max" => {
-            // Block 3 records; summarised here so they are never
-            // "unrecognized" (plan §4).
-            escape_terminal(&format!("{:?}", d))
+        "limits/oom" => {
+            // Block 3 records; summarised so they are never
+            // "unrecognized" (plan §4). No debug formatting
+            // (Gate B2: `format!("{:?}")` leaks `{}` into the
+            // journal summary, violating the summary invariant).
+            let count = d.get("count").and_then(|v| v.as_u64());
+            let max = d.get("memory_max").and_then(|v| v.as_u64());
+            let mut s = format!(
+                "oom_kill {} (memory.max {})",
+                count.map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
+                max.map(|m| m.to_string()).unwrap_or_else(|| "?".into())
+            );
+            if let Some(exec) = d.get("exec").and_then(|v| v.as_str()) {
+                s.push_str(&format!(" exec {exec}"));
+            }
+            escape_terminal(&s)
+        }
+        "limits/pids-max" => {
+            let pids = d.get("pids_max").and_then(|v| v.as_u64());
+            escape_terminal(&format!(
+                "pids.max reached ({})",
+                pids.map(|p| p.to_string()).unwrap_or_else(|| "?".into())
+            ))
         }
         _ if rec.kind.ends_with("/refused") => {
             let op = d.get("op").and_then(|v| v.as_str()).unwrap_or("operation");

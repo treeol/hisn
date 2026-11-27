@@ -1479,7 +1479,15 @@ fn json_errors(json: bool, code: &str, r: Result<ExitCode>) -> Result<ExitCode> 
             // the generic run code. Exit is 125 either way
             // (EXIT_INTERNAL, via main()).
             let msg = format!("{e:#}");
-            let code = if msg.starts_with("E_LIMITS_UNAVAILABLE") {
+            // 0.7.0 Gate B2: the launcher re-raises handshake
+            // failures prefixed with "error ", so the prefix
+            // check must tolerate it. Also, error messages carry
+            // the code immediately after that prefix.
+            let code = if msg
+                .strip_prefix("error ")
+                .unwrap_or(&msg)
+                .starts_with("E_LIMITS_UNAVAILABLE")
+            {
                 "E_LIMITS_UNAVAILABLE"
             } else {
                 code

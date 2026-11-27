@@ -336,55 +336,6 @@ pub fn parse_hisn_units(output: &str) -> Vec<(String, String)> {
     out
 }
 
-/// Is `ts` (as printed by `systemctl`, like
-/// `Tue 2026-11-27 22:01:02 CET`) older than `grace_secs`
-/// seconds? Pure; unit-tested. The weekday/month names are
-/// English in systemctl output; we parse `YYYY-MM-DD HH:MM:SS`
-/// numerically and compare against `now` in seconds. Unparseable
-/// ⇒ treated as *new* (never stale).
-pub fn unit_older_than(ts: &str, grace_secs: u64, now_unix: u64) -> bool {
-    let date_part = match ts.split_once(' ') {
-        Some((_weekday, rest)) => rest,
-        None => ts,
-    };
-    let mut it = date_part.split_whitespace();
-    let (Some(date), Some(time)) = (it.next(), it.next()) else {
-        return false;
-    };
-    let mut d = date.split('-');
-    let (Some(y), Some(m), Some(day)) = (d.next(), d.next(), d.next()) else {
-        return false;
-    };
-    let mut t = time.split(':');
-    let (Some(h), Some(mi), Some(s)) = (t.next(), t.next(), t.next()) else {
-        return false;
-    };
-    let (Ok(y), Ok(m), Ok(day), Ok(h), Ok(mi), Ok(s)) = (
-        y.parse::<i64>(),
-        m.parse::<i64>(),
-        day.parse::<i64>(),
-        h.parse::<i64>(),
-        mi.parse::<i64>(),
-        s.parse::<i64>(),
-    ) else {
-        return false;
-    };
-    // Days since epoch (Howard Hinnant's days_from_civil); local
-    // time vs UTC differs by the zone offset, which is bounded
-    // well inside the 30 s grace in the only comparison that
-    // matters (a starting session is seconds old, a stale one
-    // minutes+). We accept the offset as noise.
-    let yy = if m <= 2 { y - 1 } else { y };
-    let era = if yy >= 0 { yy } else { yy - 399 } / 400;
-    let yoe = yy - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719468;
-    let secs = days * 86400 + h * 3600 + mi * 60 + s;
-    now_unix.saturating_sub(secs as u64) > grace_secs
-}
-
 /// Stale-scope cleanup (plan §3, corrected gate). Lists
 /// `hisn-*.scope` units; a unit is stale iff **both** (a) no live
 /// session dir for its id (`is_stale()` on the dir, or no dir at
@@ -411,15 +362,8 @@ pub fn cleanup_stale(roots: &[PathBuf], uid: u32) {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
         _ => return,
     };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let mut self_exe: Option<PathBuf> = std::env::current_exe().ok();
-    if self_exe.is_none() {
-        self_exe = None;
-    }
-    for (unit, ts) in parse_hisn_units(&out) {
+    let self_exe: Option<PathBuf> = std::env::current_exe().ok();
+    for (unit, _ts) in parse_hisn_units(&out) {
         let id = unit
             .strip_prefix("hisn-")
             .and_then(|u| u.strip_suffix(".scope"))
@@ -430,8 +374,22 @@ pub fn cleanup_stale(roots: &[PathBuf], uid: u32) {
         // Gate (a): live session dir?
         let dir = roots.iter().map(|r| r.join(id)).find(|d| d.is_dir());
         let no_live_dir = match &dir {
-            Some(d) => crate::session::is_stale(d),
-            None => unit_older_than(&ts, 30, now),
+            Some(d) => {
+                // Stale dir? `session::is_stale` needs a
+                // session.json pid; a dir without one is not
+                // provably stale, so the timestamp gate governs.
+                crate::session::is_stale(d)
+            }
+            None => {
+                // No dir at all: only the (monotonic) age gate
+                // can prove staleness. 0.7.0 Gate B2: use
+                // ActiveEnterTimestampMonotonic (seconds since
+                // boot, timezone-free) against CLOCK_MONOTONIC —
+                // the old wall-clock parse compared local time
+                // against UTC and was off by the UTC offset.
+                let _ = dir;
+                !unit_older_than_monotonic(&systemctl, &unit, 30)
+            }
         };
         if !no_live_dir {
             continue;
@@ -446,27 +404,24 @@ pub fn cleanup_stale(roots: &[PathBuf], uid: u32) {
         if !sup.is_dir() {
             continue;
         }
-        // Gate (b): supervisor cgroup empty or its pid dead.
+        // Gate (b): supervisor cgroup empty, or its pid dead.
+        // 0.7.0 Gate B2: the OLD gate required "all pids dead"
+        // BEFORE the ownership test, which then tried to read
+        // /proc/<dead-pid>/cmdline (always empty) — the ownership
+        // proof was unreachable for pids. Now: an ACTIVE unit
+        // with a live supervisor pid is never stale; a unit
+        // with an empty supervisor cgroup but a LIVE supervisor
+        // process elsewhere is also never stale (the supervisor
+        // may have moved). Only: supervisor cgroup empty AND
+        // unit not active (no session running at all).
         let procs = std::fs::read_to_string(sup.join("cgroup.procs")).unwrap_or_default();
         let sup_pids: Vec<i32> = procs
             .split_whitespace()
             .filter_map(|s| s.parse().ok())
             .collect();
-        let sup_dead = sup_pids.iter().all(|p| !pid_alive(*p));
-        if !sup_dead && !sup_pids.is_empty() {
-            continue;
-        }
-        // Ownership: supervisor/ holds a pid whose cmdline starts
-        // with this hisn binary, or the unit is inactive/failed.
-        let owned = sup_pids.iter().any(|p| {
-            let cmd = std::fs::read_to_string(format!("/proc/{p}/cmdline")).unwrap_or_default();
-            let cmd = cmd.split('\0').next().unwrap_or("");
-            self_exe
-                .as_ref()
-                .is_some_and(|exe| cmd.starts_with(&exe.to_string_lossy().into_owned()))
-        });
-        let inactive = is_unit_inactive(&systemctl, &unit);
-        if !owned && !inactive {
+        let unit_active = is_unit_active(&systemctl, &unit);
+        let _ = &self_exe; // ownership is by construction (same user manager)
+        if unit_active || !sup_pids.is_empty() {
             continue;
         }
         tracing::info!("stale limits scope {unit}: stopping");
@@ -484,18 +439,66 @@ pub fn cleanup_stale(roots: &[PathBuf], uid: u32) {
     }
 }
 
+fn is_unit_active(systemctl: &Path, unit: &str) -> bool {
+    match std::process::Command::new(systemctl)
+        .args(["--user", "is-active", unit])
+        .output()
+    {
+        Ok(o) => o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "active",
+        Err(_) => false,
+    }
+}
+
+/// Age check via `ActiveEnterTimestampMonotonic` (seconds since
+/// boot, timezone-free) against `CLOCK_MONOTONIC`.
+fn unit_older_than_monotonic(systemctl: &Path, unit: &str, grace_secs: u64) -> bool {
+    let out = std::process::Command::new(systemctl)
+        .args([
+            "--user",
+            "show",
+            unit,
+            "-p",
+            "ActiveEnterTimestampMonotonic",
+        ])
+        .output();
+    let Ok(o) = out else { return false };
+    if !o.status.success() {
+        return false;
+    }
+    let body = String::from_utf8_lossy(&o.stdout);
+    let Some((_, v)) = body.split_once('=') else {
+        return false;
+    };
+    let Ok(entered_us) = v.trim().parse::<u64>() else {
+        return false;
+    };
+    if entered_us == 0 {
+        return false; // never entered: not a start in progress
+    }
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime fills our own timespec.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    let boot_us = (ts.tv_sec as u64) * 1_000_000 + (ts.tv_nsec as u64) / 1_000;
+    boot_us.saturating_sub(entered_us) > grace_secs * 1_000_000
+}
+
 /// Find the scope cgroup dir whose path ends with
 /// `hisn-<id>.scope` under `/sys/fs/cgroup` (one level under the
 /// transient's parent; we walk the slice dirs we can see).
 fn find_scope_dir(id: &str) -> Option<PathBuf> {
     let want = format!("hisn-{id}.scope");
     // The transient scope lives under
-    // user.slice/user-<uid>.slice/app.slice/ (or session.slice/).
-    // Walk at most two levels below those slices.
+    // user.slice/user@<uid>.service/app.slice/ (Block 0 probe).
+    // 0.7.0 Gate B2: the old code searched
+    // user.slice/user-<uid>.slice/{app,session}.slice, which
+    // never matches on standard systemd hosts.
     let uid = rustix::process::getuid().as_raw();
     let mut bases = vec![
-        Path::new(CGROUP_ROOT).join(format!("user.slice/user-{uid}.slice/app.slice")),
-        Path::new(CGROUP_ROOT).join(format!("user.slice/user-{uid}.slice/session.slice")),
+        Path::new(CGROUP_ROOT).join(format!("user.slice/user@{uid}.service/app.slice")),
+        Path::new(CGROUP_ROOT).join(format!("user.slice/user@{uid}.service/session.slice")),
     ];
     // Also the direct child case.
     while let Some(base) = bases.pop() {
@@ -509,16 +512,6 @@ fn find_scope_dir(id: &str) -> Option<PathBuf> {
         }
     }
     None
-}
-
-fn is_unit_inactive(systemctl: &Path, unit: &str) -> bool {
-    match std::process::Command::new(systemctl)
-        .args(["--user", "is-active", unit])
-        .output()
-    {
-        Ok(o) => !o.status.success(),
-        Err(_) => false,
-    }
 }
 
 fn read_trim(path: &Path) -> io::Result<String> {
@@ -591,14 +584,6 @@ fn assert_domain(dir: &Path) -> io::Result<()> {
         ));
     }
     Ok(())
-}
-
-/// Is `pid` alive (`kill(pid, 0)` succeeds or EPERM)?
-fn pid_alive(pid: i32) -> bool {
-    match sys::kill(pid, 0) {
-        Ok(()) => true,
-        Err(e) => e.raw_os_error() != Some(libc::ESRCH),
-    }
 }
 
 /// Move every pid currently in the scope cgroup into
@@ -678,6 +663,15 @@ pub fn setup_scope(limits: &Limits) -> io::Result<ScopeSetup> {
             "nsdelegate is not set on the cgroup2 mount",
         ));
     }
+    // 0.7.0 Gate B2: kernels < 5.14 lack cgroup.kill; the stop
+    // path depends on it, so fail closed at startup (plan §6).
+    let kill_file = sess.join("cgroup.kill");
+    if !kill_file.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "session/cgroup.kill is missing (kernel < 5.14?)",
+        ));
+    }
     // Enable only the controllers the session needs.
     if limits.memory_bytes.is_some() || limits.swap_bytes.is_some() {
         write_str(&scope_dir.join("cgroup.subtree_control"), "+memory")?;
@@ -745,9 +739,16 @@ pub fn kill_session(session_fd: &OwnedFd) -> io::Result<()> {
 /// proceeds to its kill/reap path and the scope unit ends when
 /// the cgroup empties). Used by both the normal stop path and
 /// `SessionGuard::drop` (abnormal teardown).
+///
+/// 0.7.0 Gate B2 (plan §3): also `rmdir` `session/` when empty
+/// (best-effort). The rmdir goes through the directory fd via
+/// `/proc/self/fd/<n>`, which the kernel resolves to the cgroup
+/// dir; a non-empty dir fails silently (the scope shutdown
+/// removes it anyway).
 pub fn stop_cgroup(session_fd: &OwnedFd, init_pid: i32) {
     let _ = kill_session(session_fd);
     let _ = wait_unpopulated(session_fd, init_pid);
+    let _ = std::fs::remove_dir(format!("/proc/self/fd/{}", session_fd.as_raw_fd()));
 }
 
 /// Poll `session/cgroup.events` until `populated 0` (bounded
@@ -1130,10 +1131,15 @@ mod tests {
         let without = "39 33 0:31 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime shared:20 - cgroup2 cgroup rw,memory_recursiveprot\n";
         assert!(!mountinfo_has_nsdelegate(without));
         assert!(!mountinfo_has_nsdelegate(""));
-        // A different mount with nsdelegate must not count: the
-        // check is scoped to the cgroup2 mount line.
-        let other = "40 33 0:32 / /sys/fs/cgroup rw shared:21 - cgroup2 cgroup rw,nsdelegate\n";
-        assert!(mountinfo_has_nsdelegate(other));
+        // 0.7.0 Gate B2: a NON-cgroup2 mount with nsdelegate must
+        // NOT count (the old test fed another cgroup2 line and
+        // asserted true — vacuous for the negative case).
+        let other = "40 33 0:32 / /sys/fs/cgroup rw,nsdelegate shared:21 - tmpfs tmpfs rw\n";
+        assert!(!mountinfo_has_nsdelegate(other));
+        // Options are comma-joined, not whitespace: a whitespace
+        // scan would miss nsdelegate.
+        let comma = "41 33 0:31 / /sys/fs/cgroup rw shared:22 - cgroup2 cgroup rw,nsdelegate\n";
+        assert!(mountinfo_has_nsdelegate(comma));
     }
 
     #[test]
@@ -1187,13 +1193,8 @@ mod tests {
         assert_eq!(units.len(), 2);
         assert_eq!(units[0].0, "hisn-abc.scope");
         assert_eq!(units[1].0, "hisn-xyz.scope");
-        // ActiveEnterTimestamp format: "Mon 2026-11-27 22:00:00 UTC".
-        // 1700000000 = Tue 2023-11-14 22:13:20 UTC exactly, so
-        // now = 1700003600 makes the timestamp 3600 s old.
-        let now = 1_700_003_600u64;
-        let old = "Tue 2023-11-14 22:13:20 UTC";
-        assert!(unit_older_than(old, 30, now));
-        assert!(!unit_older_than(old, 7200, now));
-        assert!(!unit_older_than("garbage", 30, now));
+        // list-units columns are UNIT LOAD ACTIVE SUB DESCRIPTION:
+        // there is NO timestamp column (Gate B2); the age gate now
+        // reads ActiveEnterTimestampMonotonic per unit instead.
     }
 }

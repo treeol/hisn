@@ -3099,6 +3099,11 @@ pub struct Prepared {
     /// 0.4.1 step 3: the rootfs as the user gave it (a store name or a path),
     /// for `ls`. `None` when the session uses the host toolchain.
     pub rootfs_display: Option<String>,
+    /// 0.7.0: effective session limits after the CLI-over-profile
+    /// merge. `Limits::none()` when nothing was requested. Block 2
+    /// applies these to cgroups; until then `prepare` refuses a
+    /// non-empty value (fail closed, Gate B1).
+    pub limits: crate::limits::Limits,
 }
 
 pub fn prepare(args: &RunArgs, uid: u32) -> Result<Prepared> {
@@ -3146,16 +3151,38 @@ pub fn prepare(args: &RunArgs, uid: u32) -> Result<Prepared> {
         Some(prof) => (prof.home.clone(), prof.rootfs.clone(), prof.net.clone()),
         None => (None, None, None),
     };
-    let (services, forwards, host_services, ssh) = match profile_doc {
+    let (services, forwards, host_services, ssh, limits_cfg) = match profile_doc {
         Some(ProfileDoc {
             services,
             forwards,
             host_services,
             ssh,
+            limits,
             ..
-        }) => (services, forwards, host_services, ssh),
-        None => (Vec::new(), Vec::new(), Vec::new(), None),
+        }) => (services, forwards, host_services, ssh, limits),
+        None => (Vec::new(), Vec::new(), Vec::new(), None, None),
     };
+    // 0.7.0: merge the profile `[limits]` with the CLI flags
+    // (plan §5). CLI wins per key. Until Block 2 applies limits
+    // to cgroups, a requested limit fails closed here (exit 125,
+    // E_LIMITS_UNAVAILABLE) — never silently run unlimited.
+    let cli_limits = crate::limits::CliLimits {
+        memory: args.memory.clone(),
+        cpus: args.cpus,
+        pids: args.pids,
+    };
+    let limits = crate::limits::merge_limits(limits_cfg.as_ref(), &cli_limits).map_err(|why| {
+        anyhow!(
+            "{}: invalid limits ({why})",
+            crate::limits::E_LIMITS_UNAVAILABLE
+        )
+    })?;
+    if limits.is_requested() {
+        return Err(anyhow!(
+            "{}: session limits are requested but cannot be applied by this build",
+            crate::limits::E_LIMITS_UNAVAILABLE
+        ));
+    }
     let ov = Overrides {
         cwd: args.cwd.as_ref().map(|c| {
             if c.is_absolute() {
@@ -3210,6 +3237,7 @@ pub fn prepare(args: &RunArgs, uid: u32) -> Result<Prepared> {
         host_services,
         ssh,
         rootfs_display,
+        limits,
     })
 }
 

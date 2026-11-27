@@ -258,6 +258,18 @@ impl RunArgs {
         if let Some(first) = validate_cli_limits(&cli).into_iter().next() {
             return Err(first);
         }
+        // Fail closed (Gate B1 finding 1): limits requested via
+        // the CLI but not yet applicable in this build must refuse
+        // rather than start an unlimited session. Block 2 replaces
+        // this refusal with real cgroup application; the exit code
+        // and error code are already the plan's.
+        let requested = cli.memory.is_some() || cli.cpus.is_some() || cli.pids.is_some();
+        if requested {
+            return Err(format!(
+                "{}: session limits are requested but cannot be applied by this build",
+                crate::limits::E_LIMITS_UNAVAILABLE
+            ));
+        }
         Ok(())
     }
 }
@@ -780,6 +792,52 @@ mod tests {
             "a command (or --detach) is required"
         );
         assert!(Cli::try_parse_from(["hisn", "run", "--network", "bridge", "--", "ls"]).is_err());
+    }
+
+    #[test]
+    fn limits_flags_parse_and_check_command_refuses_them() {
+        // Gate B1 finding 1: requested limits must fail closed in
+        // this build (Block 2 applies them; until then, refuse).
+        let run = |argv: &[&str]| match Cli::try_parse_from(argv).unwrap().command {
+            Command::Run(r) => r,
+            _ => panic!("not run"),
+        };
+        let r = run(&["hisn", "run", "--memory", "512M", "--", "ls"]);
+        assert_eq!(r.memory.as_deref(), Some("512M"));
+        assert!(r.check_command().is_err());
+        assert!(
+            r.check_command()
+                .unwrap_err()
+                .starts_with("E_LIMITS_UNAVAILABLE")
+        );
+
+        let r = run(&["hisn", "run", "--cpus", "0.5", "--", "ls"]);
+        assert_eq!(r.cpus, Some(0.5));
+        assert!(r.check_command().is_err());
+
+        let r = run(&["hisn", "run", "--pids", "64", "--", "ls"]);
+        assert_eq!(r.pids, Some(64));
+        assert!(r.check_command().is_err());
+
+        // Invalid values fail with the same messages as the profile
+        // side. `=` form: clap would otherwise take a leading `-`
+        // as the next flag name (reviewer finding).
+        let r = run(&["hisn", "run", "--memory=bogus", "--", "ls"]);
+        let e = r.check_command().unwrap_err();
+        assert!(e.starts_with("--memory:"), "{e}");
+        let r = run(&["hisn", "run", "--cpus=-1", "--", "ls"]);
+        let e = r.check_command().unwrap_err();
+        assert!(e.starts_with("--cpus:"), "{e}");
+        let r = run(&["hisn", "run", "--cpus=nan", "--", "ls"]);
+        let e = r.check_command().unwrap_err();
+        assert!(e.starts_with("--cpus:"), "{e}");
+        let r = run(&["hisn", "run", "--pids=1", "--", "ls"]);
+        let e = r.check_command().unwrap_err();
+        assert!(e.starts_with("--pids:"), "{e}");
+
+        // No limits flags: unchanged behaviour.
+        let r = run(&["hisn", "run", "--", "ls"]);
+        assert!(r.check_command().is_ok());
     }
 
     #[test]

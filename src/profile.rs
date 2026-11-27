@@ -1270,11 +1270,24 @@ pub fn explain(spec: Option<&str>) -> Result<Value> {
     // [limits] (0.7.0): one note naming the effective limits, so
     // `profile explain` covers the new keys (plan §5). Additive
     // string in the existing `notes` array — no schema change.
+    // Shows the *effective* values (post-merge, in canonical
+    // units), not the raw config: e.g. a profile with only
+    // `memory = "512M"` has effective swap 0.
     if let Some(limits) = &profile.limits {
-        notes.push(format!(
-            "limits: memory={:?} swap={:?} cpus={:?} pids={:?} (fail-closed: a session that cannot apply these does not start)",
-            limits.memory, limits.swap, limits.cpus, limits.pids
-        ));
+        let effective =
+            crate::limits::merge_limits(Some(limits), &crate::limits::CliLimits::default());
+        match effective {
+            Ok(e) => notes.push(format!(
+                "limits: memory={} swap={} cpus={} pids={} (fail-closed: a session that cannot apply these does not start)",
+                e.memory_bytes.map_or_else(|| "unset".to_string(), |b| format!("{b}B")),
+                e.swap_bytes.map_or_else(|| "unset".to_string(), |b| format!("{b}B")),
+                e.cpu_quota.map_or_else(|| "unset".to_string(), |q| format!("{q}us")),
+                e.pids.map_or_else(|| "unset".to_string(), |p| p.to_string()),
+            )),
+            Err(why) => notes.push(format!(
+                "limits: invalid ({why}); the session will not start"
+            )),
+        }
     }
     Ok(json!({
         "schema": "hisn-profile-explain/v1",
@@ -1499,6 +1512,82 @@ mod tests {
         let e = &v["errors"][0];
         assert_eq!(e["code"], "E_PROFILE_VALUE");
         assert_eq!(e["path"], "session.hostname");
+    }
+
+    #[test]
+    fn validate_json_limits_empty_table_is_an_error() {
+        // Gate B1 (reviewer finding): a full profile with an empty
+        // `[limits]` deserialises to Some(default) and the empty-table
+        // error must surface via validate --json (E_PROFILE_VALUE).
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("p.toml");
+        fs::write(
+            &p,
+            "version = \"hisn-profile/v1\"\n[policy]\nversion = \"hisn-policy/v1\"\n[limits]\n",
+        )
+        .unwrap();
+        let (ok, v) = validate_json(Some(&p));
+        assert!(!ok);
+        let errs = v["errors"].as_array().unwrap();
+        assert!(
+            errs.iter().any(|e| e["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("must set at least one of")),
+            "errors: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn validate_json_limits_value_carries_path() {
+        // A bad `[limits]` value must map to its dotted key path
+        // with E_PROFILE_VALUE (plan §5).
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("p.toml");
+        fs::write(
+            &p,
+            "version = \"hisn-profile/v1\"\n[policy]\nversion = \"hisn-policy/v1\"\n[limits]\nmemory = \"bogus\"\n",
+        )
+        .unwrap();
+        let (ok, v) = validate_json(Some(&p));
+        assert!(!ok);
+        let errs = v["errors"].as_array().unwrap();
+        // The error is reported with E_PROFILE_VALUE and a message
+        // naming the key. `path` is None: surface errors are plain
+        // strings (no structured path, unlike the inner policy's
+        // PolicyError::Invalid) — same as every other surface table.
+        let e = errs
+            .iter()
+            .find(|e| {
+                e["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .starts_with("limits.memory:")
+            })
+            .unwrap_or_else(|| panic!("no limits.memory error: {errs:?}"));
+        assert_eq!(e["code"], "E_PROFILE_VALUE");
+        assert!(e.get("path").is_none(), "{e}");
+    }
+
+    #[test]
+    fn validate_json_limits_valid_profile_is_ok() {
+        // `cpus = 2` (TOML integer) inside a full profile must parse
+        // into the f64 field (plan §5).
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("p.toml");
+        fs::write(
+            &p,
+            "version = \"hisn-profile/v1\"\n[policy]\nversion = \"hisn-policy/v1\"\n[limits]\nmemory = \"512M\"\ncpus = 2\npids = 64\n",
+        )
+        .unwrap();
+        let (ok, v) = validate_json(Some(&p));
+        assert!(ok, "errors: {:?}", v["errors"]);
+        // And the parsed profile carries the values.
+        let prof = Profile::load(&p).unwrap();
+        let limits = prof.limits.unwrap();
+        assert_eq!(limits.memory.as_deref(), Some("512M"));
+        assert_eq!(limits.cpus, Some(2.0));
+        assert_eq!(limits.pids, Some(64));
     }
 
     #[test]

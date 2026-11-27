@@ -145,7 +145,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
                 "E_RUN",
                 args.check_command()
                     .map_err(anyhow::Error::msg)
-                    .and_then(|()| supervisor::run(args, allow, cli.verbose).map(exit_u8)),
+                    .and_then(|()| supervisor::run(*args, allow, cli.verbose).map(exit_u8)),
             )
         }
         Command::Exec(a) => Ok(exit_u8(execcli::run(a)?)),

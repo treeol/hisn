@@ -25,6 +25,9 @@ pub const CPUS_MIN: f64 = 0.01;
 pub const CPUS_MAX: f64 = 1024.0;
 /// Minimum `pids` (plan §5).
 pub const PIDS_MIN: u64 = 16;
+/// Error code for a session that cannot apply its requested
+/// limits (plan §3): exit 125, fail closed, never run unlimited.
+pub const E_LIMITS_UNAVAILABLE: &str = "E_LIMITS_UNAVAILABLE";
 
 /// Effective session limits after the CLI-over-profile merge
 /// (plan §5 table). `None` = not requested for that key.
@@ -94,16 +97,21 @@ pub fn parse_size(s: &str) -> Option<u64> {
 }
 
 fn parse_size_inner(s: &str) -> Option<u64> {
-    let (digits, suffix) = s.split_at(s.len().checked_sub(1)?);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let mult: u64 = match suffix.to_ascii_uppercase().as_str() {
-        "K" => 1024,
-        "M" => 1024 * 1024,
-        "G" => 1024 * 1024 * 1024,
+    // Operate on bytes, never `split_at` by index: a trailing
+    // multi-byte character (e.g. `64µ`) must be a validation
+    // error, not a panic. `s` is untrusted CLI/profile input.
+    let bytes = s.as_bytes();
+    let (&last, digits) = bytes.split_last()?;
+    let mult: u64 = match last {
+        b'K' | b'k' => 1024,
+        b'M' | b'm' => 1024 * 1024,
+        b'G' | b'g' => 1024 * 1024 * 1024,
         _ => return None,
     };
+    if digits.is_empty() || !digits.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let digits = std::str::from_utf8(digits).ok()?;
     let n: u64 = digits.parse().ok()?;
     n.checked_mul(mult)
 }
@@ -167,14 +175,14 @@ pub fn validate_limits_config(cfg: &LimitsConfig) -> Vec<String> {
         && parse_memory(m).is_none()
     {
         errors.push(format!(
-            "limits.memory: {m:?} is not a valid memory size (expected <digits>K|M|G, 64M..1T)"
+            "limits.memory: {m:?} is not a valid memory size (expected <digits>K|M|G, 64M..1024G)"
         ));
     }
     if let Some(s) = &cfg.swap
         && parse_swap(s).is_none()
     {
         errors.push(format!(
-            "limits.swap: {s:?} is not a valid swap size (expected \"0\" or <digits>K|M|G, 1K..1T)"
+            "limits.swap: {s:?} is not a valid swap size (expected \"0\" or <digits>K|M|G, 1K..1024G)"
         ));
     }
     if let Some(c) = cfg.cpus
@@ -211,7 +219,7 @@ pub fn validate_cli_limits(cfg: &CliLimits) -> Vec<String> {
         && parse_memory(m).is_none()
     {
         errors.push(format!(
-            "--memory: {m:?} is not a valid memory size (expected <digits>K|M|G, 64M..1T)"
+            "--memory: {m:?} is not a valid memory size (expected <digits>K|M|G, 64M..1024G)"
         ));
     }
     if let Some(c) = cfg.cpus
@@ -233,38 +241,41 @@ pub fn validate_cli_limits(cfg: &CliLimits) -> Vec<String> {
 
 /// The CLI-over-profile merge (plan §5 table). CLI wins per key;
 /// there is no CLI "clear" syntax (a key can only be set, never
-/// unset, from the CLI). Assumes both sides were already
-/// validated; invalid values are treated as unset (the caller
-/// must have rejected them first).
+/// unset, from the CLI). Returns `Err` on any invalid value —
+/// never silently falls back to the other side or to unlimited,
+/// so a caller that forgets to validate cannot start an
+/// unlimited session (Gate B1 finding 3).
 ///
 /// - memory: CLI `--memory` else profile `memory`
 /// - swap: profile `swap` else `Some(0)` when effective memory is set
 /// - cpus: CLI `--cpus` else profile `cpus`
 /// - pids: CLI `--pids` else profile `pids`
-pub fn merge_limits(profile: Option<&LimitsConfig>, cli: &CliLimits) -> Limits {
-    let memory_bytes = cli.memory.as_deref().and_then(parse_memory).or_else(|| {
-        profile
-            .and_then(|p| p.memory.as_deref())
-            .and_then(parse_memory)
-    });
-    let swap_bytes = profile
-        .and_then(|p| p.swap.as_deref())
-        .and_then(parse_swap)
-        .or_else(|| memory_bytes.map(|_| 0));
-    let cpu_quota = cli
-        .cpus
-        .and_then(parse_cpus)
-        .or_else(|| profile.and_then(|p| p.cpus).and_then(parse_cpus));
-    let pids = cli
-        .pids
-        .and_then(parse_pids)
-        .or_else(|| profile.and_then(|p| p.pids).and_then(parse_pids));
-    Limits {
+pub fn merge_limits(profile: Option<&LimitsConfig>, cli: &CliLimits) -> Result<Limits, String> {
+    let memory_bytes = match (&cli.memory, profile.and_then(|p| p.memory.as_deref())) {
+        (Some(m), _) => Some(parse_memory(m).ok_or_else(|| format!("memory {m:?}"))?),
+        (None, Some(m)) => Some(parse_memory(m).ok_or_else(|| format!("memory {m:?}"))?),
+        (None, None) => None,
+    };
+    let swap_bytes = match profile.and_then(|p| p.swap.as_deref()) {
+        Some(s) => Some(parse_swap(s).ok_or_else(|| format!("swap {s:?}"))?),
+        None => memory_bytes.map(|_| 0),
+    };
+    let cpu_quota = match (cli.cpus, profile.and_then(|p| p.cpus)) {
+        (Some(c), _) => Some(parse_cpus(c).ok_or_else(|| format!("cpus {c}"))?),
+        (None, Some(c)) => Some(parse_cpus(c).ok_or_else(|| format!("cpus {c}"))?),
+        (None, None) => None,
+    };
+    let pids = match (cli.pids, profile.and_then(|p| p.pids)) {
+        (Some(p), _) => Some(parse_pids(p).ok_or_else(|| format!("pids {p}"))?),
+        (None, Some(p)) => Some(parse_pids(p).ok_or_else(|| format!("pids {p}"))?),
+        (None, None) => None,
+    };
+    Ok(Limits {
         memory_bytes,
         swap_bytes,
         cpu_quota,
         pids,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -362,9 +373,10 @@ mod tests {
 
     #[test]
     fn merge_table() {
+        let ok = |p: Option<&LimitsConfig>, c: &CliLimits| merge_limits(p, c).unwrap();
         // No profile, no CLI: nothing requested.
-        assert_eq!(merge_limits(None, &CliLimits::default()), Limits::none());
-        assert!(!merge_limits(None, &CliLimits::default()).is_requested());
+        assert_eq!(ok(None, &CliLimits::default()), Limits::none());
+        assert!(!ok(None, &CliLimits::default()).is_requested());
 
         // Profile memory + profile swap + CLI memory: CLI wins for
         // memory, profile swap is preserved (not reset).
@@ -377,12 +389,12 @@ mod tests {
             memory: Some("1G".into()),
             ..Default::default()
         };
-        let m = merge_limits(Some(&p), &c);
+        let m = ok(Some(&p), &c);
         assert_eq!(m.memory_bytes, Some(1024 * 1024 * 1024));
         assert_eq!(m.swap_bytes, Some(128 * 1024 * 1024));
 
         // CLI memory, no profile swap: swap defaults to Some(0).
-        let m = merge_limits(None, &c);
+        let m = ok(None, &c);
         assert_eq!(m.swap_bytes, Some(0));
 
         // Profile memory only: swap Some(0).
@@ -390,10 +402,7 @@ mod tests {
             memory: Some("512M".into()),
             ..Default::default()
         };
-        assert_eq!(
-            merge_limits(Some(&p2), &CliLimits::default()).swap_bytes,
-            Some(0)
-        );
+        assert_eq!(ok(Some(&p2), &CliLimits::default()).swap_bytes, Some(0));
 
         // Profile-only swap + CLI cpus: swap honoured, cpus applied.
         let p3 = LimitsConfig {
@@ -404,7 +413,7 @@ mod tests {
             cpus: Some(0.25),
             ..Default::default()
         };
-        let m = merge_limits(Some(&p3), &c3);
+        let m = ok(Some(&p3), &c3);
         assert_eq!(m.swap_bytes, Some(256 * 1024 * 1024));
         assert_eq!(m.cpu_quota, Some(25_000));
         assert!(m.is_requested());
@@ -419,9 +428,16 @@ mod tests {
             pids: Some(64),
             ..Default::default()
         };
-        let m = merge_limits(Some(&p4), &c4);
+        let m = ok(Some(&p4), &c4);
         assert_eq!(m.pids, Some(64));
         assert_eq!(m.cpu_quota, Some(200_000));
+
+        // CLI cpus wins over profile cpus.
+        let c5 = CliLimits {
+            cpus: Some(0.5),
+            ..Default::default()
+        };
+        assert_eq!(ok(Some(&p4), &c5).cpu_quota, Some(50_000));
 
         // Swap "0" from the profile is honoured verbatim.
         let p5 = LimitsConfig {
@@ -429,10 +445,68 @@ mod tests {
             swap: Some("0".into()),
             ..Default::default()
         };
-        assert_eq!(
-            merge_limits(Some(&p5), &CliLimits::default()).swap_bytes,
-            Some(0)
-        );
+        assert_eq!(ok(Some(&p5), &CliLimits::default()).swap_bytes, Some(0));
+
+        // swap > memory is allowed (kernel: swap.max is independent).
+        let p6 = LimitsConfig {
+            memory: Some("128M".into()),
+            swap: Some("1G".into()),
+            ..Default::default()
+        };
+        let m = ok(Some(&p6), &CliLimits::default());
+        assert_eq!(m.memory_bytes, Some(128 * 1024 * 1024));
+        assert_eq!(m.swap_bytes, Some(1024 * 1024 * 1024));
+
+        // swap = "0" alone (no memory) still requests limits: the
+        // session must run in the cgroup to enforce swap.max = 0.
+        let p7 = LimitsConfig {
+            swap: Some("0".into()),
+            ..Default::default()
+        };
+        let m = ok(Some(&p7), &CliLimits::default());
+        assert_eq!(m.swap_bytes, Some(0));
+        assert!(m.is_requested());
+    }
+
+    #[test]
+    fn merge_rejects_invalid_instead_of_dropping() {
+        // Invalid CLI value must not fall back to the profile value.
+        let p = LimitsConfig {
+            memory: Some("512M".into()),
+            ..Default::default()
+        };
+        let c = CliLimits {
+            memory: Some("bogus".into()),
+            ..Default::default()
+        };
+        assert!(merge_limits(Some(&p), &c).is_err());
+        // Invalid profile value must not become unlimited.
+        let p = LimitsConfig {
+            pids: Some(2),
+            ..Default::default()
+        };
+        assert!(merge_limits(Some(&p), &CliLimits::default()).is_err());
+    }
+
+    #[test]
+    fn non_ascii_size_strings_are_errors_not_panics() {
+        // Gate B1 finding 2: untrusted input must never panic.
+        for s in ["64µ", "512М", "é", "1€", "１２M"] {
+            assert_eq!(parse_memory(s), None, "{s:?}");
+            assert_eq!(parse_swap(s), None, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn checked_mul_overflow_is_an_error() {
+        // Parses as u64, overflows on multiply: exercises checked_mul
+        // (the 20-nines case fails at parse, before the multiply).
+        assert_eq!(parse_memory("20000000000G"), None);
+        assert_eq!(parse_swap("18446744073709551615K"), None);
+        // Valid by grammar but above the 1 TiB cap.
+        assert_eq!(parse_swap("1024G"), Some(1 << 40));
+        assert_eq!(parse_swap("1025G"), None);
+        assert_eq!(parse_swap("1k"), Some(1024));
     }
 
     #[test]

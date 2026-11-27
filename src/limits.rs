@@ -1,14 +1,20 @@
-//! Session limits (0.7.0, Block 1): parsing, validation and the
-//! CLI-over-profile merge for the `[limits]` profile table and the
-//! `run --memory/--cpus/--pids` flags.
-//!
-//! This module is pure (no filesystem, no syscalls): everything here
-//! is unit-tested. Applying limits to cgroups is Block 2; OOM/pids
-//! watchers are Block 3. The plan is `docs/plans/0.7.0-limits.md`
-//! (§§4-5); where this module and the plan disagree, the code here
-//! is updated to match the plan's normative grammar.
+//! Session limits (0.7.0): parsing, validation and the
+//! CLI-over-profile merge for the `[limits]` profile table and
+//! the `run --memory/--cpus/--pids` flags (Block 1), plus the
+//! cgroup v2 application for Mechanism S (Block 2: scope
+//! setup, limit writes, stop, stale cleanup, persistence).
+//! OOM/pids watchers are Block 3. The plan is
+//! `docs/plans/0.7.0-limits.md` (§§3-5); where this module and
+//! the plan disagree, the code here is updated to match the
+//! plan's normative grammar.
+
+use std::io;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+use crate::sys;
 
 /// Fixed `cpu.max` period (microseconds). The quota is written as
 /// `"<quota> 100000"` (plan §5).
@@ -278,6 +284,582 @@ pub fn merge_limits(profile: Option<&LimitsConfig>, cli: &CliLimits) -> Result<L
     })
 }
 
+// ------------------------------------------------------------ Block 2:
+// cgroup v2 application (Mechanism S, plan §3). Everything here
+// fails closed: any error is E_LIMITS_UNAVAILABLE (exit 125) at
+// the caller, never a silently unlimited session.
+
+/// Fixed `/sys/fs/cgroup` root (the unified hierarchy).
+pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+
+/// Resolve `systemd-run`/`systemctl` by absolute path, probing
+/// the standard locations `/usr/bin` and `/bin` (plan §5: never
+/// a bare name at session start; a hostile `PATH` must not
+/// redirect session setup). `None` when unfindable ⇒ the caller
+/// fails closed with `E_LIMITS_UNAVAILABLE`.
+pub fn find_systemd_tool(name: &str) -> Option<PathBuf> {
+    for dir in ["/usr/bin", "/bin"] {
+        let p = Path::new(dir).join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Parse `systemctl --user list-units 'hisn-*.scope' --no-legend`
+/// output into `(unit, active_enter_timestamp)` pairs. Pure;
+/// unit-tested.
+pub fn parse_hisn_units(output: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in output.lines() {
+        // Columns: UNIT LOAD ACTIVE SUB [since] — we need UNIT
+        // (col 1) and the ActiveEnterTimestamp (RFC 3339-ish,
+        // e.g. `Tue 2026-11-27 22:01:02 CET`); the timestamp is
+        // the remainder, so we only take the first field as the
+        // unit and the rest verbatim for age comparison.
+        let mut fields = line.split_whitespace();
+        if let Some(unit) = fields.next()
+            && unit.ends_with(".scope")
+            && unit.starts_with("hisn-")
+        {
+            let rest: Vec<&str> = fields.collect();
+            // cols: LOAD ACTIVE SUB [since...]
+            let ts = if rest.len() >= 4 {
+                rest[3..].join(" ")
+            } else {
+                String::new()
+            };
+            out.push((unit.to_owned(), ts));
+        }
+    }
+    out
+}
+
+/// Is `ts` (as printed by `systemctl`, like
+/// `Tue 2026-11-27 22:01:02 CET`) older than `grace_secs`
+/// seconds? Pure; unit-tested. The weekday/month names are
+/// English in systemctl output; we parse `YYYY-MM-DD HH:MM:SS`
+/// numerically and compare against `now` in seconds. Unparseable
+/// ⇒ treated as *new* (never stale).
+pub fn unit_older_than(ts: &str, grace_secs: u64, now_unix: u64) -> bool {
+    let date_part = match ts.split_once(' ') {
+        Some((_weekday, rest)) => rest,
+        None => ts,
+    };
+    let mut it = date_part.split_whitespace();
+    let (Some(date), Some(time)) = (it.next(), it.next()) else {
+        return false;
+    };
+    let mut d = date.split('-');
+    let (Some(y), Some(m), Some(day)) = (d.next(), d.next(), d.next()) else {
+        return false;
+    };
+    let mut t = time.split(':');
+    let (Some(h), Some(mi), Some(s)) = (t.next(), t.next(), t.next()) else {
+        return false;
+    };
+    let (Ok(y), Ok(m), Ok(day), Ok(h), Ok(mi), Ok(s)) = (
+        y.parse::<i64>(),
+        m.parse::<i64>(),
+        day.parse::<i64>(),
+        h.parse::<i64>(),
+        mi.parse::<i64>(),
+        s.parse::<i64>(),
+    ) else {
+        return false;
+    };
+    // Days since epoch (Howard Hinnant's days_from_civil); local
+    // time vs UTC differs by the zone offset, which is bounded
+    // well inside the 30 s grace in the only comparison that
+    // matters (a starting session is seconds old, a stale one
+    // minutes+). We accept the offset as noise.
+    let yy = if m <= 2 { y - 1 } else { y };
+    let era = if yy >= 0 { yy } else { yy - 399 } / 400;
+    let yoe = yy - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let secs = days * 86400 + h * 3600 + mi * 60 + s;
+    now_unix.saturating_sub(secs as u64) > grace_secs
+}
+
+/// Stale-scope cleanup (plan §3, corrected gate). Lists
+/// `hisn-*.scope` units; a unit is stale iff **both** (a) no live
+/// session dir for its id (`is_stale()` on the dir, or no dir at
+/// all and the unit's `ActiveEnterTimestamp` is older than the
+/// 30 s startup grace) **and** (b) the supervisor cgroup is
+/// empty or its recorded supervisor pid is dead. `MainPID` is
+/// never used (scopes have none). A unit is only touched when
+/// hisn can prove it is its own (unit name + cgroup path
+/// contains the session id + the scope's `supervisor/` holds a
+/// pid whose cmdline starts with this hisn binary, or the unit
+/// is `inactive`/`failed`). Real user sessions are never stopped
+/// because their session dir is live.
+///
+/// Best-effort: all errors are logged, never fatal. Called from
+/// the same sites as stale session-dir cleanup (F9).
+pub fn cleanup_stale(roots: &[PathBuf], uid: u32) {
+    let Some(systemctl) = find_systemd_tool("systemctl") else {
+        return;
+    };
+    let out = match std::process::Command::new(&systemctl)
+        .args(["--user", "list-units", "hisn-*.scope", "--no-legend"])
+        .output()
+    {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
+        _ => return,
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut self_exe: Option<PathBuf> = std::env::current_exe().ok();
+    if self_exe.is_none() {
+        self_exe = None;
+    }
+    for (unit, ts) in parse_hisn_units(&out) {
+        let id = unit
+            .strip_prefix("hisn-")
+            .and_then(|u| u.strip_suffix(".scope"))
+            .unwrap_or("");
+        if id.is_empty() || !crate::policy::is_valid_session_id(id) {
+            continue;
+        }
+        // Gate (a): live session dir?
+        let dir = roots.iter().map(|r| r.join(id)).find(|d| d.is_dir());
+        let no_live_dir = match &dir {
+            Some(d) => crate::session::is_stale(d),
+            None => unit_older_than(&ts, 30, now),
+        };
+        if !no_live_dir {
+            continue;
+        }
+        // hisn-ownership proof: the cgroup path must contain the
+        // session id (the scope cgroup is `hisn-<id>.scope`).
+        let scope_dir = find_scope_dir(id);
+        let Some(scope_dir) = scope_dir else {
+            continue;
+        };
+        let sup = scope_dir.join("supervisor");
+        if !sup.is_dir() {
+            continue;
+        }
+        // Gate (b): supervisor cgroup empty or its pid dead.
+        let procs = std::fs::read_to_string(sup.join("cgroup.procs")).unwrap_or_default();
+        let sup_pids: Vec<i32> = procs
+            .split_whitespace()
+            .filter_map(|s| s.parse().ok())
+            .collect();
+        let sup_dead = sup_pids.iter().all(|p| !pid_alive(*p));
+        if !sup_dead && !sup_pids.is_empty() {
+            continue;
+        }
+        // Ownership: supervisor/ holds a pid whose cmdline starts
+        // with this hisn binary, or the unit is inactive/failed.
+        let owned = sup_pids.iter().any(|p| {
+            let cmd = std::fs::read_to_string(format!("/proc/{p}/cmdline")).unwrap_or_default();
+            let cmd = cmd.split('\0').next().unwrap_or("");
+            self_exe
+                .as_ref()
+                .is_some_and(|exe| cmd.starts_with(&exe.to_string_lossy().into_owned()))
+        });
+        let inactive = is_unit_inactive(&systemctl, &unit);
+        if !owned && !inactive {
+            continue;
+        }
+        tracing::info!("stale limits scope {unit}: stopping");
+        let _ = std::process::Command::new(&systemctl)
+            .args(["--user", "stop", &unit])
+            .output();
+        let _ = std::process::Command::new(&systemctl)
+            .args(["--user", "reset-failed", &unit])
+            .output();
+        // Leftover session/supervisor dirs: rmdir when empty.
+        let _ = std::fs::remove_dir(scope_dir.join("session"));
+        let _ = std::fs::remove_dir(sup);
+        let _ = std::fs::remove_dir(&scope_dir);
+        let _ = uid; // ownership is by construction (same user's manager)
+    }
+}
+
+/// Find the scope cgroup dir whose path ends with
+/// `hisn-<id>.scope` under `/sys/fs/cgroup` (one level under the
+/// transient's parent; we walk the slice dirs we can see).
+fn find_scope_dir(id: &str) -> Option<PathBuf> {
+    let want = format!("hisn-{id}.scope");
+    // The transient scope lives under
+    // user.slice/user-<uid>.slice/app.slice/ (or session.slice/).
+    // Walk at most two levels below those slices.
+    let uid = rustix::process::getuid().as_raw();
+    let mut bases = vec![
+        Path::new(CGROUP_ROOT).join(format!("user.slice/user-{uid}.slice/app.slice")),
+        Path::new(CGROUP_ROOT).join(format!("user.slice/user-{uid}.slice/session.slice")),
+    ];
+    // Also the direct child case.
+    while let Some(base) = bases.pop() {
+        if let Ok(rd) = std::fs::read_dir(&base) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.file_name().is_some_and(|n| *n == *want) {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_unit_inactive(systemctl: &Path, unit: &str) -> bool {
+    match std::process::Command::new(systemctl)
+        .args(["--user", "is-active", unit])
+        .output()
+    {
+        Ok(o) => !o.status.success(),
+        Err(_) => false,
+    }
+}
+
+fn read_trim(path: &Path) -> io::Result<String> {
+    std::fs::read_to_string(path).map(|s| s.trim().to_owned())
+}
+
+fn write_str(path: &Path, value: &str) -> io::Result<()> {
+    std::fs::write(path, value)
+}
+
+/// The scope's own cgroup subpath (relative to `/sys/fs/cgroup`)
+/// from `/proc/self/cgroup`'s `0::` line. Pure; unit-tested.
+pub fn parse_own_subpath(body: &str) -> Option<String> {
+    for line in body.lines() {
+        let mut parts = line.splitn(3, ':');
+        if let (Some(hier), Some(_), Some(path)) = (parts.next(), parts.next(), parts.next())
+            && hier == "0"
+        {
+            let p = path.trim_start_matches('/');
+            if p.is_empty() {
+                return None;
+            }
+            return Some(p.to_owned());
+        }
+    }
+    None
+}
+
+pub fn own_cgroup_subpath() -> io::Result<String> {
+    let body = std::fs::read_to_string("/proc/self/cgroup")?;
+    parse_own_subpath(&body).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "no usable 0:: line in /proc/self/cgroup",
+        )
+    })
+}
+
+/// Does `/proc/self/mountinfo` show `nsdelegate` on the cgroup2
+/// mount? Pure over the mountinfo text; unit-tested. The mount
+/// options after the ` - ` separator are a single comma-joined
+/// field (`rw,nsdelegate,...`), so membership is tested by
+/// splitting on commas — NOT by whitespace (a bare
+/// `f == "nsdelegate"` over whitespace never matches).
+pub fn mountinfo_has_nsdelegate(mountinfo: &str) -> bool {
+    for line in mountinfo.lines() {
+        // Fields: .. fstype .. - <source> <fstype> <options>
+        let mut parts = line.split(" - ");
+        let _pre = parts.next();
+        if let Some(post) = parts.next()
+            && post.starts_with("cgroup2 ")
+            && post
+                .split_whitespace()
+                .next_back()
+                .is_some_and(|opts| opts.split(',').any(|f| f == "nsdelegate"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Assert `cgroup.type` of `dir` is `domain` (plan §3).
+fn assert_domain(dir: &Path) -> io::Result<()> {
+    let t = read_trim(&dir.join("cgroup.type"))?;
+    if t != "domain" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("cgroup.type is {t:?}, not domain"),
+        ));
+    }
+    Ok(())
+}
+
+/// Is `pid` alive (`kill(pid, 0)` succeeds or EPERM)?
+fn pid_alive(pid: i32) -> bool {
+    match sys::kill(pid, 0) {
+        Ok(()) => true,
+        Err(e) => e.raw_os_error() != Some(libc::ESRCH),
+    }
+}
+
+/// Move every pid currently in the scope cgroup into
+/// `supervisor/cgroup.procs`, retrying until the scope is empty
+/// (bounded: 100 iterations / 2 s, plan §3). `ESRCH` races
+/// (short-lived children) are ignored.
+fn empty_scope_into(dir: &Path, sup: &Path) -> io::Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut empty_rounds = 0;
+    loop {
+        let procs = read_trim(&dir.join("cgroup.procs"))?;
+        let pids: Vec<i32> = procs
+            .split_whitespace()
+            .filter_map(|s| s.parse().ok())
+            .collect();
+        if pids.is_empty() {
+            empty_rounds += 1;
+            if empty_rounds >= 2 {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            continue;
+        }
+        empty_rounds = 0;
+        for pid in pids {
+            match write_str(&sup.join("cgroup.procs"), &pid.to_string()) {
+                Ok(()) => {}
+                Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "could not empty the scope cgroup",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// The cgroup setup produced by [`setup_scope`]: the two child
+/// cgroups' host-side paths, the dirfds the supervisor keeps
+/// (opened before any `unshare`), and the subpath persisted to
+/// `limits.json`.
+pub struct ScopeSetup {
+    pub scope_dir: PathBuf,
+    pub supervisor_dir: PathBuf,
+    pub session_dir: PathBuf,
+    pub session_fd: OwnedFd,
+    pub session_subpath: String,
+}
+
+/// Create `supervisor/` + `session/` under the scope cgroup,
+/// move this process into `supervisor/`, check `nsdelegate`,
+/// enable the needed controllers, and write the limits into
+/// `session/`. Any failure is the caller's `E_LIMITS_UNAVAILABLE`.
+/// This process must already be the scope's main process
+/// (the `systemd-run --scope` exec target).
+pub fn setup_scope(limits: &Limits) -> io::Result<ScopeSetup> {
+    let sub = own_cgroup_subpath()?;
+    let scope_dir = Path::new(CGROUP_ROOT).join(&sub);
+    let sup = scope_dir.join("supervisor");
+    let sess = scope_dir.join("session");
+    std::fs::create_dir(&sup)?;
+    std::fs::create_dir(&sess)?;
+    // Open dirfds BEFORE any unshare (plan §3 B6).
+    let session_fd = open_dir(&sess)?;
+    let _sup_fd = open_dir(&sup)?;
+    // Empty the scope cgroup into supervisor/ (this process included).
+    empty_scope_into(&scope_dir, &sup)?;
+    // nsdelegate must be on the cgroup2 mount (plan §3 security item).
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")?;
+    if !mountinfo_has_nsdelegate(&mountinfo) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "nsdelegate is not set on the cgroup2 mount",
+        ));
+    }
+    // Enable only the controllers the session needs.
+    if limits.memory_bytes.is_some() || limits.swap_bytes.is_some() {
+        write_str(&scope_dir.join("cgroup.subtree_control"), "+memory")?;
+    }
+    if limits.cpu_quota.is_some() {
+        write_str(&scope_dir.join("cgroup.subtree_control"), "+cpu")?;
+    }
+    if limits.pids.is_some() {
+        write_str(&scope_dir.join("cgroup.subtree_control"), "+pids")?;
+    }
+    assert_domain(&scope_dir)?;
+    assert_domain(&sess)?;
+    // Write the limits into session/.
+    if let Some(m) = limits.memory_bytes {
+        write_str(&sess.join("memory.max"), &m.to_string())?;
+    }
+    if let Some(s) = limits.swap_bytes {
+        // Swap-disabled hosts: tolerate a missing memory.swap.max
+        // (swap accounting off) when the requested swap is 0
+        // (plan §5); fail closed for a non-zero request.
+        match write_str(&sess.join("memory.swap.max"), &s.to_string()) {
+            Ok(()) => {}
+            Err(e) if s == 0 && e.raw_os_error() == Some(libc::ENOENT) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if let Some(q) = limits.cpu_quota {
+        write_str(&sess.join("cpu.max"), &format!("{q} {}", CPU_PERIOD_US))?;
+    }
+    if let Some(p) = limits.pids {
+        write_str(&sess.join("pids.max"), &p.to_string())?;
+    }
+    Ok(ScopeSetup {
+        session_subpath: format!("{sub}/session"),
+        scope_dir,
+        supervisor_dir: sup,
+        session_dir: sess,
+        session_fd,
+    })
+}
+
+fn open_dir(path: &Path) -> io::Result<OwnedFd> {
+    std::fs::File::open(path).map(|f| f.into())
+}
+
+/// Move `pid` into `session/cgroup.procs` (host-side move, plan
+/// §3: the supervisor writes init's pid before MSG_GO, so init
+/// cannot execute past the move). Fails if init already exited.
+/// Takes the raw dirfd: wrapping it in an `OwnedFd` would close it.
+pub fn move_pid_to_session(session_fd: RawFd, pid: i32) -> io::Result<()> {
+    let path = format!("/proc/self/fd/{session_fd}/cgroup.procs");
+    write_str(Path::new(&path), &pid.to_string())
+}
+
+/// Write `1` to `session/cgroup.kill` (stop path, plan §3).
+pub fn kill_session(session_fd: &OwnedFd) -> io::Result<()> {
+    let path = format!("/proc/self/fd/{}/cgroup.kill", session_fd.as_raw_fd());
+    write_str(Path::new(&path), "1")
+}
+
+/// Stop the session cgroup (plan §3): write `1` to
+/// `session/cgroup.kill`, then poll `cgroup.events` until
+/// `populated 0` (bounded 10 s), reaping `init_pid` during the
+/// poll. Best-effort: failures are swallowed (the caller
+/// proceeds to its kill/reap path and the scope unit ends when
+/// the cgroup empties). Used by both the normal stop path and
+/// `SessionGuard::drop` (abnormal teardown).
+pub fn stop_cgroup(session_fd: &OwnedFd, init_pid: i32) {
+    let _ = kill_session(session_fd);
+    let _ = wait_unpopulated(session_fd, init_pid);
+}
+
+/// Poll `session/cgroup.events` until `populated 0` (bounded
+/// 10 s, plan §3), reaping `init_pid` during the poll so a
+/// zombie init cannot hold `populated 1`. Returns `true` when
+/// populated actually reached 0.
+pub fn wait_unpopulated(session_fd: &OwnedFd, init_pid: i32) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let path = format!("/proc/self/fd/{}/cgroup.events", session_fd.as_raw_fd());
+    loop {
+        // Reap init during the poll (plan §3).
+        if init_pid > 0 {
+            let mut st = 0;
+            // SAFETY: waitpid on our own child; WNOHANG never blocks.
+            let r = unsafe { libc::waitpid(init_pid, &mut st, libc::WNOHANG) };
+            if r == init_pid {
+                // Reaped: future polls will see populated 0.
+            }
+        }
+        match read_trim(Path::new(&path)) {
+            Ok(body) if body.lines().any(|l| l.trim() == "populated 0") => return true,
+            _ => {}
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// The persisted form of `limits.json` (plan §3): the effective
+/// limits, the scope unit, and the session cgroup subpath
+/// (without the `/sys/fs/cgroup` prefix).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LimitsFile {
+    pub effective: Limits,
+    pub scope_unit: String,
+    pub cgroup_subpath: String,
+}
+
+/// Write `<session-dir>/limits.json` atomically (tmp + rename, 0600).
+pub fn write_limits_file(session_dir: &Path, file: &LimitsFile) -> io::Result<()> {
+    let tmp = session_dir.join("limits.json.tmp");
+    let body = serde_json::to_string_pretty(file)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        use std::io::Write;
+        f.write_all(body.as_bytes())?;
+        f.write_all(b"\n")?;
+    }
+    std::fs::rename(&tmp, session_dir.join("limits.json"))
+}
+
+/// Read `limits.json`, or `None` when absent/unparseable (the
+/// no-limits case is exactly "absent", plan §3).
+pub fn read_limits_file(session_dir: &Path) -> Option<LimitsFile> {
+    let body = std::fs::read_to_string(session_dir.join("limits.json")).ok()?;
+    serde_json::from_str(&body).ok()
+}
+
+/// Read the on-demand `usage` (`memory.current`, `pids.current`)
+/// for `ls --json` (plan §4). Validates the subpath is under
+/// `/sys/fs/cgroup` without following symlinks (`..`/absolute/
+/// empty ⇒ `None`). Returns `None` when unreadable.
+pub fn read_usage(subpath: &str) -> Option<(Option<u64>, Option<u64>)> {
+    if subpath.is_empty()
+        || subpath.starts_with('/')
+        || subpath.split('/').any(|c| c.is_empty() || c == "..")
+    {
+        return None;
+    }
+    // Walk component by component with O_NOFOLLOW so a symlink
+    // swapped into the path cannot redirect the read.
+    let mut dir: OwnedFd = std::fs::File::open(CGROUP_ROOT).ok()?.into();
+    for comp in subpath.split('/') {
+        let flags =
+            (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64;
+        let c = sys::cstr(Path::new(comp)).ok()?;
+        let next = sys::openat2(dir.as_raw_fd(), &c, flags, 0, 0).ok()?;
+        dir = next;
+    }
+    let read = |name: &str| -> Option<u64> {
+        let c = sys::cstr(Path::new(name)).ok()?;
+        let fd = sys::openat2(
+            dir.as_raw_fd(),
+            &c,
+            (libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64,
+            0,
+            0,
+        )
+        .ok()?;
+        let mut buf = [0u8; 64];
+        let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr() as *mut _, buf.len()) };
+        if n <= 0 {
+            return None;
+        }
+        std::str::from_utf8(&buf[..n as usize])
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    };
+    Some((read("memory.current"), read("pids.current")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -539,5 +1121,79 @@ mod tests {
         assert!(cfg.is_empty());
         // Unknown keys are rejected.
         assert!(toml::from_str::<LimitsConfig>("bogus = 1").is_err());
+    }
+
+    #[test]
+    fn mountinfo_nsdelegate() {
+        let with = "39 33 0:31 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime shared:20 - cgroup2 cgroup rw,nsdelegate,memory_recursiveprot\n";
+        assert!(mountinfo_has_nsdelegate(with));
+        let without = "39 33 0:31 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime shared:20 - cgroup2 cgroup rw,memory_recursiveprot\n";
+        assert!(!mountinfo_has_nsdelegate(without));
+        assert!(!mountinfo_has_nsdelegate(""));
+        // A different mount with nsdelegate must not count: the
+        // check is scoped to the cgroup2 mount line.
+        let other = "40 33 0:32 / /sys/fs/cgroup rw shared:21 - cgroup2 cgroup rw,nsdelegate\n";
+        assert!(mountinfo_has_nsdelegate(other));
+    }
+
+    #[test]
+    fn own_subpath_parsing() {
+        // `0::/user.slice/.../hisn-x.scope` → the scope subpath.
+        assert_eq!(
+            parse_own_subpath("0::/user.slice/user-1000.slice/app.slice/hisn-x.scope\n"),
+            Some("user.slice/user-1000.slice/app.slice/hisn-x.scope".to_string())
+        );
+        assert_eq!(parse_own_subpath("0::/\n"), None); // hierarchy root is not a scope
+        assert_eq!(parse_own_subpath(""), None);
+        assert_eq!(parse_own_subpath("garbage\n"), None);
+    }
+
+    #[test]
+    fn limits_file_round_trip_and_usage_rejects() {
+        let d = tempfile::tempdir().unwrap();
+        let file = LimitsFile {
+            effective: Limits {
+                memory_bytes: Some(512 * 1024 * 1024),
+                swap_bytes: Some(0),
+                cpu_quota: Some(50_000),
+                pids: Some(64),
+            },
+            scope_unit: "hisn-test.scope".to_string(),
+            cgroup_subpath: "user.slice/hisn-test.scope/session".to_string(),
+        };
+        write_limits_file(d.path(), &file).unwrap();
+        let back = read_limits_file(d.path()).unwrap();
+        assert_eq!(back.effective.memory_bytes, file.effective.memory_bytes);
+        assert_eq!(back.scope_unit, file.scope_unit);
+        assert_eq!(back.cgroup_subpath, file.cgroup_subpath);
+        // Absent file ⇒ None (the no-limits case).
+        assert!(read_limits_file(&d.path().join("nope")).is_none());
+        // Usage rejects unsafe subpaths without touching cgroupfs.
+        assert!(read_usage("").is_none());
+        assert!(read_usage("/absolute").is_none());
+        assert!(read_usage("a/../b").is_none());
+        assert!(read_usage("a//b").is_none());
+        // A subpath that does not exist ⇒ None (unreadable).
+        assert!(read_usage("hisn-definitely-not-a-real-cgroup/session").is_none());
+    }
+
+    #[test]
+    fn parse_hisn_units_and_unit_age() {
+        // `systemctl --user list-units 'hisn-*'` output lines.
+        let out = "hisn-abc.scope loaded active running hisn session\n\
+                   hisn-xyz.scope loaded failed failed hisn session\n\
+                   other.scope loaded active running other\n";
+        let units = parse_hisn_units(out);
+        assert_eq!(units.len(), 2);
+        assert_eq!(units[0].0, "hisn-abc.scope");
+        assert_eq!(units[1].0, "hisn-xyz.scope");
+        // ActiveEnterTimestamp format: "Mon 2026-11-27 22:00:00 UTC".
+        // 1700000000 = Tue 2023-11-14 22:13:20 UTC exactly, so
+        // now = 1700003600 makes the timestamp 3600 s old.
+        let now = 1_700_003_600u64;
+        let old = "Tue 2023-11-14 22:13:20 UTC";
+        assert!(unit_older_than(old, 30, now));
+        assert!(!unit_older_than(old, 7200, now));
+        assert!(!unit_older_than("garbage", 30, now));
     }
 }

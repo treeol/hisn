@@ -80,6 +80,33 @@ pub enum Command {
         #[command(subcommand)]
         command: RootfsCommand,
     },
+    /// 0.7.0: run the supervisor inside a transient user scope
+    /// (Mechanism S). Hidden: only the limits launcher in `run`
+    /// invokes this, via `systemd-run --scope -- <self>
+    /// __supervisor-inner …`. The full `run` arguments travel as
+    /// `--args-json` (JSON of `RunArgs`); declared `--env`
+    /// values are redirected to a 0600 env file and never appear
+    /// in any argv (same rule as `--env-file`).
+    #[command(hide = true, alias = "__supervisor-inner")]
+    SupervisorInner(SupervisorInnerArgs),
+}
+
+/// Arguments of the hidden `__supervisor-inner` entry (0.7.0).
+#[derive(Debug, Args)]
+pub struct SupervisorInnerArgs {
+    /// JSON of the original `RunArgs` (with `env` emptied and the
+    /// values appended to `env_files` by the launcher).
+    #[arg(long)]
+    pub args_json: String,
+    /// The session id resolved by the launcher (forced).
+    #[arg(long)]
+    pub session_id: String,
+    /// Handshake fd number (non-CLOEXEC, survives the execs).
+    #[arg(long, value_name = "FD")]
+    pub ready_fd: i32,
+    /// Global verbosity, forwarded by the launcher.
+    #[arg(long, default_value_t = 0)]
+    pub verbose: u8,
 }
 
 #[derive(Debug, Subcommand)]
@@ -113,14 +140,14 @@ pub struct ImportArgs {
     pub replace: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, serde::Serialize, serde::Deserialize)]
 pub enum NetworkArg {
     None,
     Host,
     Open,
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Args, serde::Serialize, serde::Deserialize)]
 pub struct RunArgs {
     /// Policy file (hisn-policy/v1 TOML). Built-in defaults if omitted.
     #[arg(long)]
@@ -250,6 +277,9 @@ impl RunArgs {
         }
         // 0.7.0: `run --memory/--cpus/--pids` use the same grammar
         // and bounds as the profile `[limits]` keys (plan §5).
+        // Application is fail-closed in `prepare`/the launcher
+        // (E_LIMITS_UNAVAILABLE, exit 125) — validity is checked
+        // here, applicability by the cgroup setup.
         let cli = CliLimits {
             memory: self.memory.clone(),
             cpus: self.cpus,
@@ -257,18 +287,6 @@ impl RunArgs {
         };
         if let Some(first) = validate_cli_limits(&cli).into_iter().next() {
             return Err(first);
-        }
-        // Fail closed (Gate B1 finding 1): limits requested via
-        // the CLI but not yet applicable in this build must refuse
-        // rather than start an unlimited session. Block 2 replaces
-        // this refusal with real cgroup application; the exit code
-        // and error code are already the plan's.
-        let requested = cli.memory.is_some() || cli.cpus.is_some() || cli.pids.is_some();
-        if requested {
-            return Err(format!(
-                "{}: session limits are requested but cannot be applied by this build",
-                crate::limits::E_LIMITS_UNAVAILABLE
-            ));
         }
         Ok(())
     }
@@ -795,29 +813,25 @@ mod tests {
     }
 
     #[test]
-    fn limits_flags_parse_and_check_command_refuses_them() {
-        // Gate B1 finding 1: requested limits must fail closed in
-        // this build (Block 2 applies them; until then, refuse).
+    fn limits_flags_parse_and_check_command_validates() {
+        // Block 2: check_command validates grammar/bounds only;
+        // application (and its E_LIMITS_UNAVAILABLE failure) is in
+        // prepare/the launcher.
         let run = |argv: &[&str]| match Cli::try_parse_from(argv).unwrap().command {
             Command::Run(r) => r,
             _ => panic!("not run"),
         };
         let r = run(&["hisn", "run", "--memory", "512M", "--", "ls"]);
         assert_eq!(r.memory.as_deref(), Some("512M"));
-        assert!(r.check_command().is_err());
-        assert!(
-            r.check_command()
-                .unwrap_err()
-                .starts_with("E_LIMITS_UNAVAILABLE")
-        );
+        assert!(r.check_command().is_ok());
 
         let r = run(&["hisn", "run", "--cpus", "0.5", "--", "ls"]);
         assert_eq!(r.cpus, Some(0.5));
-        assert!(r.check_command().is_err());
+        assert!(r.check_command().is_ok());
 
         let r = run(&["hisn", "run", "--pids", "64", "--", "ls"]);
         assert_eq!(r.pids, Some(64));
-        assert!(r.check_command().is_err());
+        assert!(r.check_command().is_ok());
 
         // Invalid values fail with the same messages as the profile
         // side. `=` form: clap would otherwise take a leading `-`

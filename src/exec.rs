@@ -523,12 +523,18 @@ impl ExecClient {
                 reply.strip_prefix("err ").unwrap_or(&reply)
             )));
         };
-        // Correlate: the id must match this request.
+        // Correlate: the id must match this request. 0.7.0: the
+        // reply may carry a third field, the placement path the
+        // helper used (`clone3`/`self-move`/`none`); only the pid
+        // is parsed here (spawn_path is recorded by the
+        // supervisor from its own first-spawn probe, plan §4).
         match rest.split_once(' ') {
-            Some((their_id, cpid)) if their_id.trim() == id.to_string() => cpid
-                .trim()
-                .parse()
-                .map_err(|_| internal(format!("bad helper reply {reply:?}"))),
+            Some((their_id, cpid)) if their_id.trim() == id.to_string() => {
+                let pid_str = cpid.split_whitespace().next().unwrap_or("");
+                pid_str
+                    .parse()
+                    .map_err(|_| internal(format!("bad helper reply {reply:?}")))
+            }
             _ => {
                 *guard = None;
                 Err(internal(format!("uncorrelated helper reply {reply:?}")))
@@ -747,6 +753,15 @@ pub struct ExecContext {
     pub require_scope: bool,
     pub seccomp: Vec<BpfProgram>,
     pub ns: NsFds,
+    /// 0.7.0: `O_DIRECTORY` fd of the session's `session/` cgroup
+    /// (host side), opened by the supervisor before any `unshare`
+    /// and held across the helper fork. `Some` iff the session
+    /// requested limits. Execs are spawned *into* this cgroup via
+    /// `clone3(CLONE_INTO_CGROUP)` (born there — no race window);
+    /// registration requires the caller's delegated domain, whose
+    /// absence (`EPERM`) drops to self-move too (plan §3).
+    /// `None` ⇒ plain `fork()`, byte-identical to 0.6.7.
+    pub cgroup_session: Option<OwnedFd>,
 }
 
 /// The helper `E`: forked once by the supervisor while single-threaded, stays
@@ -786,6 +801,11 @@ fn helper_loop(chan: &OwnedFd, ctx: &ExecContext) -> io::Result<()> {
     unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
     let mut keep = ctx.ns.raws();
     keep.push(chan.as_raw_fd());
+    // 0.7.0: the session cgroup dirfd survives into every C (it
+    // is the clone3 target / self-move handle), so it is kept.
+    if let Some(fd) = &ctx.cgroup_session {
+        keep.push(fd.as_raw_fd());
+    }
     sys::close_all_except(&keep);
     // The supervisor's stdin/stdout are not ours to hold (stderr stays for
     // diagnostics).
@@ -801,6 +821,12 @@ fn helper_loop(chan: &OwnedFd, ctx: &ExecContext) -> io::Result<()> {
         }
     }
     let mut buf = vec![0u8; 128 * 1024];
+    // 0.7.0: which placement path the first successful spawn
+    // used. Reported back on every `ok` reply (supervisor-internal
+    // channel only) so the supervisor can record `spawn_path` in
+    // `limits/applied`. `None` until the first spawn; stays
+    // `None` when there is no cgroup (no limits).
+    let mut spawn_path: Option<&'static str> = None;
     loop {
         let r = sys::recv_with_fds(chan.as_raw_fd(), &mut buf)?;
         if r.len == 0 {
@@ -810,20 +836,24 @@ fn helper_loop(chan: &OwnedFd, ctx: &ExecContext) -> io::Result<()> {
             None => (0, "err bad request line".to_string()),
             Some((id, body)) => match prepare_request(body, r.fds, r.truncated) {
                 Ok((spec, fds)) => {
-                    // SAFETY: the helper is single-threaded (forked before
-                    // any supervisor thread); the child only runs `child_c`.
-                    let pid = unsafe { libc::fork() };
-                    if pid == 0 {
-                        child_c(ctx, &spec, fds);
+                    // 0.7.0: spawn C into session/ via
+                    // clone3(CLONE_INTO_CGROUP) when a cgroup fd
+                    // is present; fall back to plain fork + C's
+                    // self-move only on ENOSYS/EINVAL.
+                    // `spawn_child` takes ownership of `fds` (the
+                    // child inherits them; the parent's copies are
+                    // closed there on both paths).
+                    let (pid, used) = spawn_child(ctx, &spec, fds);
+                    if spawn_path.is_none() {
+                        spawn_path = used;
                     }
-                    // The parent's copies of the stdio and status fds close here.
-                    drop(fds);
                     (
                         id,
                         if pid < 0 {
                             format!("err fork: {}", io::Error::last_os_error())
                         } else {
-                            format!("ok {id} {pid}")
+                            let sp = spawn_path.unwrap_or("none");
+                            format!("ok {id} {pid} {sp}")
                         },
                     )
                 }
@@ -832,6 +862,33 @@ fn helper_loop(chan: &OwnedFd, ctx: &ExecContext) -> io::Result<()> {
         };
         sys::send_with_fds(chan.as_raw_fd(), reply.as_bytes(), &[])?;
     }
+}
+
+/// Fork `C`, placing it into the session cgroup when configured. Two probed placements are available: direct-zero-args `clone3`, or C’s first synchronous write of its own PID to `session/cgroup.procs`. The third return value is `clone3`, `self-move`, or `none`.
+fn spawn_child(
+    ctx: &ExecContext,
+    spec: &ExecSpec,
+    fds: Vec<OwnedFd>,
+) -> (libc::pid_t, Option<&'static str>) {
+    if let Some(cg) = &ctx.cgroup_session {
+        match unsafe { sys::clone3_into_cgroup(cg.as_raw_fd()) } {
+            Ok(0) => child_c(ctx, spec, fds, false),
+            Ok(pid) => return (pid, Some("clone3")),
+            Err(e) if sys::clone3_fallback_allowed(&e) => {
+                let pid = unsafe { libc::fork() };
+                if pid == 0 {
+                    child_c(ctx, spec, fds, true);
+                }
+                return (pid, if pid == 0 { None } else { Some("self-move") });
+            }
+            Err(_) => return (-1, None),
+        }
+    }
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        child_c(ctx, spec, fds, false);
+    }
+    (pid, None)
 }
 
 /// Split `<id> <json>`; `None` if there is no id prefix.
@@ -878,7 +935,12 @@ fn die(status: RawFd, msg: &str) -> ! {
 }
 
 /// `C`: still outside the sandbox pid ns; joins the namespaces, forks `D`.
-fn child_c(ctx: &ExecContext, spec: &ExecSpec, fds: Vec<OwnedFd>) -> ! {
+///
+/// `self_move` is the 0.7.0 fallback (plan §3): when `clone3`
+/// returned `ENOSYS`/`EINVAL`, C's first action — before any
+/// `setns`/confinement — is writing its own pid into
+/// `session/cgroup.procs` via the kept dirfd.
+fn child_c(ctx: &ExecContext, spec: &ExecSpec, fds: Vec<OwnedFd>, self_move: bool) -> ! {
     // SAFETY: restoring the default disposition inherited as SIG_IGN from E.
     unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
     let status = fds.last().expect("status fd").as_raw_fd();
@@ -887,6 +949,19 @@ fn child_c(ctx: &ExecContext, spec: &ExecSpec, fds: Vec<OwnedFd>) -> ! {
             die(status, &format!("{what}: {e}"));
         }
     };
+    if self_move {
+        // The dirfd is in `keep` (helper_loop), so it is open here.
+        // `move_pid_to_session` takes the raw fd (wrapping it in an
+        // OwnedFd here would close it on drop).
+        let cg = match &ctx.cgroup_session {
+            Some(fd) => fd.as_raw_fd(),
+            None => die(status, "cgroup self-move without a cgroup fd"),
+        };
+        step(
+            "cgroup self-move",
+            crate::limits::move_pid_to_session(cg, unsafe { libc::getpid() }),
+        );
+    }
     let _ = sys::prctl(1 /* PR_SET_PDEATHSIG */, libc::SIGKILL as u64, 0, 0, 0);
     // PDEATHSIG race: if the parent died between fork and prctl we are
     // already orphaned — fail closed instead of running unparented.

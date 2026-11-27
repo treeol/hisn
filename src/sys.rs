@@ -829,6 +829,83 @@ pub unsafe fn clone_ns(flags: c_int) -> io::Result<libc::pid_t> {
     cvt(r).map(|p| p as libc::pid_t)
 }
 
+/// `clone3(2)` placing the child directly into the cgroup behind
+/// `cgroup_fd`: the child is **born** in that cgroup, with no
+/// observable moment in the parent's cgroup. Returns `0` in the
+/// child, the child's pid in the parent — same contract as
+/// [`clone_ns`].
+///
+/// `CLONE_INTO_CGROUP` is `1ULL << 33` (not a 32-bit flag) and
+/// the `cgroup` field alone does nothing without it. The full
+/// 88-byte `clone_args` size is passed. Must run in the calling
+/// process's delegated cgroup domain (the target's parent is
+/// writable by the caller), which hisn's own supervisor scope
+/// guarantees.
+///
+/// The caller decides the fallback: on `ENOSYS`/`EINVAL`/`EPERM`
+/// only, [`clone3_fallback_allowed`] may be used; any other
+/// errno is a hard failure (fail closed, like a `fork` failure).
+///
+/// # Safety
+/// Like `fork`: the caller must be single-threaded, and the child
+/// may only run code that is safe after fork. `cgroup_fd` must be
+/// an open fd of the target cgroup directory (the kernel checks
+/// it resolves to a cgroup).
+pub unsafe fn clone3_into_cgroup(cgroup_fd: RawFd) -> io::Result<libc::pid_t> {
+    /// `CLONE_INTO_CGROUP` (include/uapi/linux/sched.h): `1ULL << 33`.
+    const CLONE_INTO_CGROUP: u64 = 1 << 33;
+    #[repr(C)]
+    struct CloneArgs {
+        flags: u64,
+        pidfd: u64,
+        child_tid: u64,
+        parent_tid: u64,
+        exit_signal: u64,
+        stack: u64,
+        stack_size: u64,
+        tls: u64,
+        set_tid: u64,
+        set_tid_size: u64,
+        cgroup: u64,
+    }
+    let args = CloneArgs {
+        flags: CLONE_INTO_CGROUP,
+        pidfd: 0,
+        child_tid: 0,
+        parent_tid: 0,
+        exit_signal: libc::SIGCHLD as u64,
+        stack: 0,
+        stack_size: 0,
+        tls: 0,
+        set_tid: 0,
+        set_tid_size: 0,
+        cgroup: cgroup_fd as u64,
+    };
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_clone3,
+            &args as *const CloneArgs,
+            std::mem::size_of::<CloneArgs>() as u64,
+        )
+    };
+    cvt(r).map(|p| p as libc::pid_t)
+}
+
+/// True iff `e` is one of the errnos that permit the self-move
+/// fallback after a failed [`clone3_into_cgroup`]: `ENOSYS`
+/// (syscall absent, kernel < 5.7), `EINVAL` (`CLONE_INTO_CGROUP`
+/// unsupported), or `EPERM` (the caller cannot write the
+/// target's `cgroup.procs` — e.g. a seccomp filter that denies
+/// the syscall outright, or a target outside the caller's
+/// delegated domain). Any other errno must fail closed, never
+/// fall back (plan §3).
+pub fn clone3_fallback_allowed(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(code) if code == libc::ENOSYS || code == libc::EINVAL || code == libc::EPERM
+    )
+}
+
 pub fn isatty(fd: RawFd) -> bool {
     // SAFETY: isatty only inspects the descriptor.
     unsafe { libc::isatty(fd) == 1 }

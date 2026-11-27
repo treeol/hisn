@@ -148,6 +148,15 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
                     .and_then(|()| supervisor::run(*args, allow, cli.verbose).map(exit_u8)),
             )
         }
+        // 0.7.0: the scope supervisor (hidden; only the limits
+        // launcher invokes this). Errors go to the handshake fd
+        // via run_supervisor_with_ready; the exit code is the
+        // supervisor's own (never mapped to 125 here — the
+        // launcher maps pre-ready failures to 125).
+        Command::SupervisorInner(a) => {
+            let code = supervisor::run_inner(a)?;
+            Ok(exit_u8(code))
+        }
         Command::Exec(a) => Ok(exit_u8(execcli::run(a)?)),
         Command::ExecStatus(a) => Ok(exit_u8(execcli::run_exec_status(a)?)),
         Command::ExecOutput(a) => Ok(exit_u8(execcli::run_exec_output(a)?)),
@@ -786,6 +795,34 @@ fn session_v2_json(
             })
         })
         .unwrap_or(Value::Null);
+    // 0.7.0 (plan §4): effective limits + live usage, from the
+    // persisted limits.json. Both null when no limits were
+    // requested or the file is absent/unreadable.
+    let limits_json = {
+        let f = hisn::limits::read_limits_file(dir);
+        match f {
+            Some(f) => json!({
+                "memory_bytes": f.effective.memory_bytes,
+                "swap_bytes": f.effective.swap_bytes,
+                "cpu_quota": f.effective.cpu_quota,
+                "pids": f.effective.pids,
+            }),
+            None => Value::Null,
+        }
+    };
+    let usage_json = {
+        let f = hisn::limits::read_limits_file(dir);
+        match f {
+            Some(f) => match hisn::limits::read_usage(&f.cgroup_subpath) {
+                Some((memory_current, pids_current)) => json!({
+                    "memory_current": memory_current,
+                    "pids_current": pids_current,
+                }),
+                None => Value::Null,
+            },
+            None => Value::Null,
+        }
+    };
     json!({
         "id": id,
         "dir": dir.display().to_string(),
@@ -823,6 +860,8 @@ fn session_v2_json(
         "clients": clients,
         "members": members,
         "lease": lease,
+        "limits": limits_json,
+        "usage": usage_json,
     })
 }
 

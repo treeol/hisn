@@ -65,6 +65,11 @@ pub struct InitConfig {
     /// Caller's uid/gid in the supervisor's namespace; mapped 1:1 (single id).
     pub uid: u32,
     pub gid: u32,
+    /// 0.7.0 (plan §3): when the session requested limits, init
+    /// (already host-side-moved into `session/`) unshares a new
+    /// cgroup namespace so `/proc/self/cgroup` inside the sandbox
+    /// is rooted at `session/`. Fails closed on any error.
+    pub new_cgroup: bool,
 }
 
 /// Entry point in the cloned child. Never returns.
@@ -95,6 +100,14 @@ fn run_init(cfg: &InitConfig, chan: &OwnedFd) -> Result<i32> {
     let (n, _) = sys::recv_with_fd(chan.as_raw_fd(), &mut b).context("waiting for supervisor")?;
     if n != 1 || b[0] != MSG_GO {
         bail!("supervisor went away before setup");
+    }
+
+    // 2. (0.7.0, plan §3) New cgroup namespace, rooted at the
+    // `session/` cgroup the supervisor moved us into before GO.
+    // Before pivot_root and before Landlock, so no host cgroup
+    // path is visible inside the sandbox. Fails closed.
+    if cfg.new_cgroup {
+        sys::unshare(libc::CLONE_NEWCGROUP).context("unshare(CLONE_NEWCGROUP)")?;
     }
 
     // 3-9. Filesystem: private propagation, tmpfs root, plan, pivot.

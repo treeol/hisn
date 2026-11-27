@@ -3163,9 +3163,11 @@ pub fn prepare(args: &RunArgs, uid: u32) -> Result<Prepared> {
         None => (Vec::new(), Vec::new(), Vec::new(), None, None),
     };
     // 0.7.0: merge the profile `[limits]` with the CLI flags
-    // (plan §5). CLI wins per key. Until Block 2 applies limits
-    // to cgroups, a requested limit fails closed here (exit 125,
-    // E_LIMITS_UNAVAILABLE) — never silently run unlimited.
+    // (plan §5). CLI wins per key. The effective limits are
+    // carried in `Prepared::limits` and applied by the launcher
+    // (systemd-run scope + cgroup writes, plan §3); a failure to
+    // apply them is E_LIMITS_UNAVAILABLE (exit 125) there, never
+    // a silently unlimited session.
     // A merge error is a *validation* failure, not unavailability
     // (unreachable through the normal path: Profiles load with
     // surface validation and check_command validates the flags
@@ -3191,12 +3193,6 @@ pub fn prepare(args: &RunArgs, uid: u32) -> Result<Prepared> {
     };
     let limits = crate::limits::merge_limits(limits_cfg.as_ref(), &cli_limits)
         .map_err(|why| anyhow!("invalid limits ({why})"))?;
-    if limits.is_requested() {
-        return Err(anyhow!(
-            "{}: session limits are requested but cannot be applied by this build",
-            crate::limits::E_LIMITS_UNAVAILABLE
-        ));
-    }
     let ov = Overrides {
         cwd: args.cwd.as_ref().map(|c| {
             if c.is_absolute() {
@@ -3381,10 +3377,364 @@ pub fn run(args: RunArgs, allow_host_abstract: bool, verbose: u8) -> Result<i32>
     // accept (step 2's event wait), prints "<id> <name|-> ready" and exits 0.
     // Without --detach the process becomes the supervisor and blocks until the
     // session ends, exactly as before.
+    //
+    // 0.7.0 (plan §3): when limits are requested, `run` becomes the
+    // Mechanism S launcher instead (see `run_limits_scoped`).
+    // Without requested limits, nothing changes (no systemd-run).
+    let (uid, _gid, _username) = getids(verbose);
+    let prepared = prepare(&args, uid)?;
+    if prepared.limits.is_requested() {
+        return run_limits_scoped(args, allow_host_abstract, verbose, prepared, uid);
+    }
     if args.detach {
         return run_detached(args, allow_host_abstract, verbose);
     }
     run_supervisor(args, allow_host_abstract, verbose)
+}
+
+/// The Mechanism S launcher (plan §3). See [`run`] for the
+/// outcome mapping. `prepared` is the already-loaded document
+/// (single load per process): the inner supervisor reuses it.
+fn run_limits_scoped(
+    args: RunArgs,
+    _allow_host_abstract: bool,
+    verbose: u8,
+    _prepared: Prepared,
+    uid: u32,
+) -> Result<i32> {
+    // Resolve the session id NOW (the launcher needs it for the
+    // unit name and the pre-clean lock). A duplicate explicit id
+    // is E_EXISTS, not E_LIMITS_UNAVAILABLE (plan §3).
+    let id = match &args.session_id {
+        Some(i) if crate::policy::is_valid_session_id(i) => i.clone(),
+        Some(i) => return Err(anyhow!("invalid session id {i:?}")),
+        None => session::random_id()?,
+    };
+    let roots = session::runtime_roots(std::env::var("XDG_RUNTIME_DIR").ok().as_deref(), uid);
+    let root = session::pick_root(&roots);
+    let dir_path = root.join(&id);
+    if dir_path.is_dir() && !session::is_stale(&dir_path) {
+        return Err(anyhow!("session {id} already exists"));
+    }
+    // Pre-clean + per-id lock (plan §3): held from here until
+    // the session dir exists (the inner supervisor creates it
+    // shortly after exec; the lock fd is inherited across
+    // systemd-run into the supervisor, which holds it until
+    // run_supervisor_inner publishes the dir).
+    let lock_path = root.join(format!(".hisn-limits-{id}.lock"));
+    let lock = {
+        use std::os::unix::fs::OpenOptionsExt;
+        // The lock file's contents are irrelevant (flock only);
+        // truncate so a stale large file cannot linger.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&lock_path)
+            .with_context(|| format!("opening limits lock {}", lock_path.display()))?
+    };
+    // SAFETY: flock(2) on our own fd; the lock is held until the
+    // fd closes (the supervisor inherits it across systemd-run).
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(io::Error::last_os_error()).context("flocking limits lock");
+    }
+    // Pre-clean (only when no live session dir exists, which we
+    // checked above under the lock): stop a leftover scope.
+    if !dir_path.is_dir()
+        && let Some(systemctl) = crate::limits::find_systemd_tool("systemctl")
+    {
+        let unit = format!("hisn-{id}.scope");
+        let _ = std::process::Command::new(&systemctl)
+            .args(["--user", "stop", &unit])
+            .output();
+        let _ = std::process::Command::new(&systemctl)
+            .args(["--user", "reset-failed", &unit])
+            .output();
+    }
+    // Stale-scope cleanup at the same sites as stale dir cleanup
+    // (plan §3): best-effort, never fatal.
+    crate::limits::cleanup_stale(&roots, uid);
+
+    // R2 (plan §7): a transient scope dies with the user manager
+    // (last logout) unless linger is enabled. Warn, never fail:
+    // foreground sessions do not need linger.
+    if args.detach
+        && let Some(loginctl) = crate::limits::find_systemd_tool("loginctl")
+        && let Ok(o) = std::process::Command::new(&loginctl)
+            .args(["show-user", &uid.to_string(), "-p", "Linger"])
+            .output()
+        && o.status.success()
+        && String::from_utf8_lossy(&o.stdout).trim() == "Linger=no"
+    {
+        eprintln!(
+            "hisn: warning: linger is off for this user; \
+             a detached limits session will not survive logout \
+             (enable with: loginctl enable-linger)"
+        );
+    }
+
+    let Some(systemd_run) = crate::limits::find_systemd_tool("systemd-run") else {
+        return Err(anyhow!(
+            "{}: systemd-run not found (absolute path probe of /usr/bin, /bin)",
+            crate::limits::E_LIMITS_UNAVAILABLE
+        ));
+    };
+    let unit = format!("hisn-{id}.scope");
+    // The self path to exec inside the scope. current_exe is the
+    // hisn binary; the inner entry is a hidden subcommand.
+    let self_exe = std::env::current_exe().with_context(|| {
+        format!(
+            "{}: cannot locate own executable",
+            crate::limits::E_LIMITS_UNAVAILABLE
+        )
+    })?;
+    // Handshake pipe: non-CLOEXEC so it survives exec systemd-run
+    // and the re-exec into __supervisor-inner (probe3-verified:
+    // fd inheritance through `systemd-run --scope`).
+    let (hs_read, hs_write) = {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: pipe2 writes two descriptors; no CLOEXEC flag.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), 0) } != 0 {
+            return Err(io::Error::last_os_error()).context("handshake pipe");
+        }
+        // SAFETY: fresh descriptors we own.
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+    };
+    // Secret-safe hand-off: declared --env values never appear in
+    // any argv. Move them into a 0600 env file in the runtime
+    // root (same trust domain as the session dir) and pass the
+    // file via --env-file semantics (identical validation).
+    let mut inner_args = RunArgs {
+        policy: args.policy.clone(),
+        profile: args.profile.clone(),
+        cwd: args.cwd.clone(),
+        session_id: Some(id.clone()),
+        name: args.name.clone(),
+        network: args.network,
+        allow_host_abstract_sockets: args.allow_host_abstract_sockets,
+        ssh_agent_socket: args.ssh_agent_socket.clone(),
+        quiet_risk: args.quiet_risk,
+        home_persist: args.home_persist.clone(),
+        rootfs_path: args.rootfs_path.clone(),
+        grants: args.grants.clone(),
+        env: Vec::new(),
+        workspace: args.workspace.clone(),
+        env_files: args.env_files.clone(),
+        memory: args.memory.clone(),
+        cpus: args.cpus,
+        pids: args.pids,
+        detach: false,
+        json: false,
+        ready_fd: None,
+        command: args.command.clone(),
+    };
+    let mut env_tmp: Option<PathBuf> = None;
+    if !args.env.is_empty() {
+        let p = root.join(format!(".hisn-limits-{id}.env"));
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&p)
+                .with_context(|| format!("writing limits env file {}", p.display()))?;
+            for line in &args.env {
+                writeln!(f, "{line}")?;
+            }
+        }
+        inner_args.env_files.push(p.clone());
+        env_tmp = Some(p);
+    }
+    let args_json = serde_json::to_string(&inner_args).map_err(|e| {
+        anyhow!(
+            "{}: serializing run args: {e}",
+            crate::limits::E_LIMITS_UNAVAILABLE
+        )
+    })?;
+    // SAFETY: fork before any threads exist (the supervisor starts
+    // them later); the child only execs systemd-run.
+    let child = unsafe { libc::fork() };
+    if child < 0 {
+        if let Some(p) = &env_tmp {
+            let _ = std::fs::remove_file(p);
+        }
+        return Err(io::Error::last_os_error()).context("fork limits launcher child");
+    }
+    if child == 0 {
+        // Child: exec systemd-run --scope. Close the read end;
+        // keep the write end (non-CLOEXEC by design). The lock fd
+        // is inherited (no CLOEXEC) so the supervisor holds it;
+        // the parent drops its copy after the handshake.
+        drop(hs_read);
+        let unit_arg = format!("--unit={unit}");
+        let self_exe_s = self_exe.to_string_lossy().into_owned();
+        let c_strings: Vec<std::ffi::CString> = [
+            systemd_run.as_os_str().as_encoded_bytes().to_vec(),
+            b"--user".to_vec(),
+            b"--scope".to_vec(),
+            b"-p".to_vec(),
+            b"Delegate=yes".to_vec(),
+            b"--quiet".to_vec(),
+            unit_arg.into_bytes(),
+            b"--".to_vec(),
+            self_exe_s.clone().into_bytes(),
+            b"__supervisor-inner".to_vec(),
+            b"--args-json".to_vec(),
+            args_json.clone().into_bytes(),
+            b"--session-id".to_vec(),
+            id.clone().into_bytes(),
+            b"--ready-fd".to_vec(),
+            hs_write.as_raw_fd().to_string().into_bytes(),
+            b"--verbose".to_vec(),
+            verbose.to_string().into_bytes(),
+        ]
+        .iter()
+        .map(|b| {
+            std::ffi::CString::new(b.clone())
+                .unwrap_or_else(|_| std::ffi::CString::new("").unwrap())
+        })
+        .collect();
+        let ptrs: Vec<*const libc::c_char> = c_strings
+            .iter()
+            .map(|c| c.as_ptr())
+            .chain(std::iter::once(std::ptr::null()))
+            .collect();
+        // SAFETY: execv with a fully-built argv; never returns on success.
+        unsafe { libc::execv(c_strings[0].as_ptr(), ptrs.as_ptr()) };
+        // exec failed: report through the handshake pipe, exit 127
+        // (the parent maps a pre-ready exit to 125).
+        let msg = format!(
+            "error {}: exec systemd-run failed: {}\n",
+            crate::limits::E_LIMITS_UNAVAILABLE,
+            io::Error::last_os_error()
+        );
+        // SAFETY: plain write on our own fd.
+        unsafe { libc::write(hs_write.as_raw_fd(), msg.as_ptr() as *const _, msg.len()) };
+        unsafe { libc::_exit(127) };
+    }
+    drop(hs_write);
+    // Parent: read exactly one handshake line ("ready" or "error …").
+    let line = read_line_from(&hs_read);
+    drop(hs_read);
+    let first = line.lines().next().unwrap_or("").trim().to_owned();
+    // The user's own --ready-fd (if any) is forwarded on success:
+    // the handshake fd *is* the inner supervisor's ready fd
+    // (plan §3); the launcher relays readiness to the caller's fd.
+    // The inner supervisor writes `ready <id>` (report_ready);
+    // accept exactly that form (or the bare word).
+    let ready = first == "ready" || first.starts_with("ready ");
+    if ready {
+        if let Some(rfd) = args.ready_fd {
+            // SAFETY: plain write on the caller's fd.
+            unsafe { libc::write(rfd, c"ready\n".as_ptr() as *const _, 6) };
+        }
+        // The env file has been consumed by the inner supervisor
+        // (it reads --env-file during its startup, before ready).
+        if let Some(p) = &env_tmp {
+            let _ = std::fs::remove_file(p);
+        }
+        drop(lock);
+        if args.detach {
+            // The scope keeps the supervisor alive; the parent
+            // exits 0 (run --detach semantics preserved) after
+            // printing the same ready object the detached path
+            // prints (hisn-run/v1 on --json, else "<id> <name> ready").
+            if args.json {
+                println!("{}", run_ready_json(&id, args.name.as_deref()));
+            } else {
+                let name = args.name.as_deref().unwrap_or("-");
+                println!("{id} {name} ready");
+            }
+            return Ok(0);
+        }
+        // Foreground: stay as the scope's supervisor. The child
+        // is in this process group, so terminal signals reach it
+        // anyway; we additionally forward SIGINT/SIGTERM/SIGHUP
+        // as a backstop, and exit with the child's status
+        // (exit 37 propagates — probe3).
+        return wait_child_forwarding(child);
+    }
+    if let Some(p) = &env_tmp {
+        let _ = std::fs::remove_file(p);
+    }
+    drop(lock);
+    // Handshake error, or EOF (child exited before ready). Reap
+    // the child so we do not leave a zombie (bounded).
+    let mut st = 0;
+    // SAFETY: waitpid on our own child, non-blocking.
+    unsafe { libc::waitpid(child, &mut st, libc::WNOHANG) };
+    if first.starts_with("error") {
+        return Err(anyhow!("{first}"));
+    }
+    Err(anyhow!(
+        "{}: systemd-run exited before the session was ready",
+        crate::limits::E_LIMITS_UNAVAILABLE
+    ))
+}
+
+/// Read one line from `fd` (bounded); `""` on EOF/error. The fd
+/// stays owned by the caller (we only read).
+fn read_line_from(fd: &OwnedFd) -> String {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 512];
+    loop {
+        // SAFETY: read on our own fd.
+        let n = unsafe { libc::read(fd.as_raw_fd(), tmp.as_mut_ptr() as *mut _, tmp.len()) };
+        if n <= 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n as usize]);
+        if buf.contains(&b'\n') {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Foreground-launcher wait: forward SIGINT/SIGTERM/SIGHUP to the
+/// `systemd-run` child and exit with its status (plan §3).
+fn wait_child_forwarding(child: libc::pid_t) -> Result<i32> {
+    let sigs = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+    sig::install(&sigs).context("installing signal forwarding")?;
+    let old = sig::block(&sigs).context("blocking signals for forwarding")?;
+    loop {
+        let mut st = 0;
+        // SAFETY: waitpid on our own child, non-blocking.
+        let w = unsafe { libc::waitpid(child, &mut st, libc::WNOHANG) };
+        if w == child {
+            sig::restore_mask(&old);
+            if libc::WIFEXITED(st) {
+                return Ok(libc::WEXITSTATUS(st));
+            }
+            if libc::WIFSIGNALED(st) {
+                return Ok(128 + libc::WTERMSIG(st));
+            }
+            return Ok(1);
+        }
+        if w < 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::ECHILD) {
+                sig::restore_mask(&old);
+                return Ok(1);
+            }
+            if e.raw_os_error() != Some(libc::EINTR) {
+                sig::restore_mask(&old);
+                return Err(e).context("waiting for systemd-run");
+            }
+        }
+        // Sleep until a forwarded signal arrives (or the child
+        // exits and the next poll notices). Bounded by poll
+        // timeout via sigsuspend on the *previous* mask.
+        sig::wait(&old);
+        for s in sig::take_pending() {
+            // SAFETY: kill(2) on our own child; ESRCH is ignored.
+            unsafe { libc::kill(child, s) };
+        }
+    }
 }
 
 /// Print RISK lines to stderr (one per widening capability), unless
@@ -3588,6 +3938,26 @@ fn parse_ready_report(line: &str) -> ReadyReport {
 
 fn run_supervisor(args: RunArgs, allow_host_abstract: bool, verbose: u8) -> Result<i32> {
     run_supervisor_with_ready(args, allow_host_abstract, verbose, None, None)
+}
+
+/// The hidden `__supervisor-inner` entry (0.7.0, plan §3): the
+/// supervisor runs inside the transient scope. The full `run`
+/// arguments travel as `--args-json`; the session id is forced
+/// to the launcher's; the handshake fd is the ready fd (the
+/// existing `ready_fd` mechanism, reused). This process then
+/// runs `run_supervisor_with_ready` exactly like a foreground
+/// supervisor — `run_supervisor_inner` sees `prep.limits` and
+/// performs the cgroup setup (plan §3).
+pub fn run_inner(a: crate::cli::SupervisorInnerArgs) -> Result<i32> {
+    let mut args: RunArgs =
+        serde_json::from_str(&a.args_json).map_err(|e| anyhow!("invalid --args-json: {e}"))?;
+    args.session_id = Some(a.session_id.clone());
+    let allow = args.allow_host_abstract_sockets;
+    // SAFETY: the fd number came from the launcher through two
+    // execs; it is the handshake pipe write end. We take ownership
+    // so it closes when the supervisor exits.
+    let ready_fd = unsafe { OwnedFd::from_raw_fd(a.ready_fd) };
+    run_supervisor_with_ready(args, allow, a.verbose, None, Some(ready_fd))
 }
 
 /// A CLOEXEC pipe as `(read, write)`.
@@ -3907,6 +4277,7 @@ fn run_supervisor_inner(
         session_id: &id,
         declared_env: &declared_env,
         ready_fd,
+        limits: prep.limits,
     });
     // 0.4.0 step 5 / O3: keep the dir as stopped if the session was stopped
     // (hisn stop or idle expiry). Otherwise remove it (normal exit).
@@ -4049,6 +4420,9 @@ struct SessionStart<'a> {
     session_id: &'a str,
     declared_env: &'a std::collections::BTreeMap<String, String>,
     ready_fd: Option<OwnedFd>,
+    /// 0.7.0: effective session limits (plan §5). `Limits::none()`
+    /// when nothing was requested — then no cgroup work happens.
+    limits: crate::limits::Limits,
 }
 
 /// Early-exit cleanup for a started session (0.4.3): on drop, kills the
@@ -4062,6 +4436,11 @@ struct SessionGuard {
     init_pid: i32,
     host_pids: Vec<i32>,
     armed: bool,
+    /// 0.7.0: the session cgroup dirfd, if limits were applied.
+    /// On abnormal teardown the guard writes `cgroup.kill` and
+    /// polls `populated 0` before its kill/reap, so abnormal
+    /// in-process teardown matches normal stop (plan §3).
+    cgroup_session: Option<OwnedFd>,
 }
 
 impl SessionGuard {
@@ -4070,6 +4449,7 @@ impl SessionGuard {
             init_pid,
             host_pids: Vec::new(),
             armed: true,
+            cgroup_session: None,
         }
     }
 
@@ -4082,6 +4462,11 @@ impl Drop for SessionGuard {
     fn drop(&mut self) {
         if !self.armed {
             return;
+        }
+        // 0.7.0: abnormal teardown — cgroup.kill + poll before
+        // the kill/reap below (plan §3).
+        if let Some(cg) = &self.cgroup_session {
+            crate::limits::stop_cgroup(cg, self.init_pid);
         }
         for pid in &self.host_pids {
             // Host services run in their own process group (leader's pid is
@@ -4127,6 +4512,7 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
         session_id,
         declared_env,
         ready_fd,
+        limits,
     } = start;
     let session_started = std::time::Instant::now();
     let oom_baseline = read_oom_kill(&own_memory_events_path());
@@ -4154,6 +4540,44 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
     let journal = crate::journal::Journal::new(workspace_dir.clone(), session_id.to_owned());
     let session_name = sessionmeta::read(&sdir.path).and_then(|m| m.name);
     journal.session_start_with_marker(session_name.as_deref());
+    // 0.7.0 (plan §3): cgroup setup, inside the scope. The
+    // session dir exists by now, so a failure can be journaled
+    // as `limits/unavailable` (post-prepare path) + exit 125.
+    // dirfds are opened here, before any unshare (B6). On
+    // success: `limits/applied` + `limits.json`.
+    let mut session_cgroup_fd: Option<OwnedFd> = None;
+    if limits.is_requested() {
+        match crate::limits::setup_scope(&limits) {
+            Ok(setup) => {
+                let file = crate::limits::LimitsFile {
+                    effective: limits,
+                    scope_unit: format!("hisn-{session_id}.scope"),
+                    cgroup_subpath: setup.session_subpath.clone(),
+                };
+                if let Err(e) = crate::limits::write_limits_file(&sdir.path, &file) {
+                    journal.limits_unavailable("write-failed", "limits.json", &e.to_string());
+                    return Err(anyhow!(
+                        "{}: writing limits.json: {e}",
+                        crate::limits::E_LIMITS_UNAVAILABLE
+                    ));
+                }
+                // spawn_path: clone3 is the primary (plan §3).
+                // The helper reports the path it actually used on
+                // every ok reply; the supervisor records
+                // "clone3" here and amends it if the first exec
+                // falls back to self-move.
+                journal.limits_applied(&limits, &file.scope_unit, "clone3");
+                session_cgroup_fd = Some(setup.session_fd);
+            }
+            Err(e) => {
+                journal.limits_unavailable("delegate-failed", "setup_scope", &e.to_string());
+                return Err(anyhow!(
+                    "{}: cgroup setup failed: {e}",
+                    crate::limits::E_LIMITS_UNAVAILABLE
+                ));
+            }
+        }
+    }
     let git_before = gitreport::snapshot(&policy.cwd);
     let mut rules = static_rules(&plan, &policy, &roots);
     let prepared = prepare_session_env(
@@ -4189,6 +4613,7 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
         detach: args.detach,
         uid,
         gid,
+        new_cgroup: session_cgroup_fd.is_some(),
     };
 
     // ADR 0022 open mode: find the DNS upstreams before anything is
@@ -4210,8 +4635,15 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
         exec_ns,
         net_listener,
         dns_fds,
-    } = start_namespaces(uid, gid, cfg, verbose, sdir)?;
+    } = start_namespaces(uid, gid, cfg, verbose, sdir, session_cgroup_fd.as_ref())?;
     let mut guard = SessionGuard::new(pid);
+    // 0.7.0: arm the abnormal-teardown cgroup.kill (plan §3).
+    // Duplicate the supervisor's fd so both the guard and the
+    // normal stop path hold one.
+    if let Some(cg) = &session_cgroup_fd {
+        // SAFETY: dup gives us a fresh fd we own.
+        guard.cgroup_session = Some(unsafe { OwnedFd::from_raw_fd(libc::dup(cg.as_raw_fd())) });
+    }
 
     // ADR 0022 open mode: netns-differs startup assertion (fails closed).
     // The supervisor must NOT be in the sandbox netns; if it is (e.g. a
@@ -4239,6 +4671,13 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
         exec_ll,
         exec_require_scope,
         exec_seccomp,
+        // 0.7.0: the exec helper spawns every C into session/
+        // via clone3 (plan §3). Duplicate the supervisor's fd so
+        // the supervisor keeps its own for stop.
+        session_cgroup_fd.as_ref().map(|fd| {
+            // SAFETY: dup gives us a fresh fd we own.
+            unsafe { OwnedFd::from_raw_fd(libc::dup(fd.as_raw_fd())) }
+        }),
     )?;
     drop(mntns_fd);
 
@@ -4432,6 +4871,14 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
     // Phase: teardown (host services, in-sandbox services, drain).
     teardown_services(&host_pids, &service_handles);
     control::drain(std::time::Duration::from_secs(2));
+    // 0.7.0 (plan §3): stop — write 1 to session/cgroup.kill,
+    // poll cgroup.events until populated 0 (bounded 10 s),
+    // reaping init during the poll so a zombie init cannot hold
+    // populated 1. Only session/ is removed by hisn (rmdir when
+    // empty); supervisor/ is removed by systemd with the scope.
+    if let Some(cg) = &session_cgroup_fd {
+        crate::limits::stop_cgroup(cg, pid);
+    }
     drop(shared);
     Ok(SessionEnd {
         code,
@@ -4690,6 +5137,7 @@ fn start_namespaces(
     cfg: InitConfig,
     verbose: u8,
     sdir: &SessionDir,
+    cgroup_session: Option<&OwnedFd>,
 ) -> Result<Namespaces> {
     // ---- 2. our own userns S + mount-ns copy (single-threaded here)
     write_s_maps_and_unshare(uid, gid)?;
@@ -4737,6 +5185,15 @@ fn start_namespaces(
         None
     };
     let sandbox_pidns = sys::ns_inode(pid, "pid").context("sandbox pid namespace")?;
+    // 0.7.0 (plan §3): host-side init move. Init is blocked in
+    // recv_with_fd waiting for MSG_GO, so it cannot execute past
+    // the move — the GO protocol itself is the happens-before.
+    // If init already exited, the write fails and start fails
+    // with E_LIMITS_UNAVAILABLE.
+    if let Some(cg) = cgroup_session {
+        crate::limits::move_pid_to_session(cg.as_raw_fd(), pid)
+            .context("moving init into session cgroup")?;
+    }
     sys::send_with_fd(sup_end.as_raw_fd(), &[MSG_GO], None)?;
     let mut buf = [0u8; 4096];
     // READY may carry up to MAX_READY_FDS fds in open mode (root + pty? +
@@ -4837,6 +5294,7 @@ fn start_helpers(
     exec_ll: crate::landlock::LandlockPlan,
     exec_require_scope: bool,
     exec_seccomp: Vec<seccompiler::BpfProgram>,
+    cgroup_session: Option<OwnedFd>,
 ) -> Result<(HelperClient, ExecClient)> {
     let helper = spawn_helper(mntns_fd)?;
     let exec_client = spawn_exec_helper(ExecContext {
@@ -4845,6 +5303,7 @@ fn start_helpers(
         require_scope: exec_require_scope,
         seccomp: exec_seccomp,
         ns: exec_ns,
+        cgroup_session,
     })?;
     Ok((helper, exec_client))
 }
@@ -6549,30 +7008,20 @@ mod tests {
             cpus: None,
             pids: None,
         };
-        // Profile with [limits]: refused with E_LIMITS_UNAVAILABLE.
+        // Profile with [limits]: merged into Prepared::limits
+        // (application is the launcher's job, Block 2).
         let p = d.path().join("lim.toml");
         fs::write(
             &p,
             "version = \"hisn-profile/v1\"\n[policy]\nversion = \"hisn-policy/v1\"\n[limits]\nmemory = \"512M\"\n",
         )
         .unwrap();
-        let e = match prepare(&mk_args(Some(p.to_string_lossy().into_owned()), None), 1000) {
-            Ok(_) => panic!("profile limits must be refused"),
-            Err(e) => e,
-        };
-        assert!(
-            format!("{e:#}").starts_with("E_LIMITS_UNAVAILABLE"),
-            "{e:#}"
-        );
-        // CLI-only limits: same refusal.
-        let e = match prepare(&mk_args(None, Some("512M".into())), 1000) {
-            Ok(_) => panic!("CLI limits must be refused"),
-            Err(e) => e,
-        };
-        assert!(
-            format!("{e:#}").starts_with("E_LIMITS_UNAVAILABLE"),
-            "{e:#}"
-        );
+        let pr = prepare(&mk_args(Some(p.to_string_lossy().into_owned()), None), 1000).unwrap();
+        assert_eq!(pr.limits.memory_bytes, Some(512 * 1024 * 1024));
+        assert!(pr.limits.is_requested());
+        // CLI-only limits: same merge.
+        let pr = prepare(&mk_args(None, Some("512M".into())), 1000).unwrap();
+        assert_eq!(pr.limits.memory_bytes, Some(512 * 1024 * 1024));
         // No limits anywhere: Limits::none().
         let p2 = d.path().join("plain.toml");
         fs::write(

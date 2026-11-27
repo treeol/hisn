@@ -568,6 +568,43 @@ impl Journal {
         }
     }
 
+    /// 0.7.0 (plan §4): one `limits/applied` record at start,
+    /// after the cgroup writes succeed. Best-effort.
+    pub fn limits_applied(
+        &self,
+        limits: &crate::limits::Limits,
+        scope_unit: &str,
+        spawn_path: &str,
+    ) {
+        let _ = self.append(
+            "limits/applied",
+            None,
+            json!({
+                "memory_bytes": limits.memory_bytes,
+                "swap_bytes": limits.swap_bytes,
+                "cpu_quota": limits.cpu_quota,
+                "pids": limits.pids,
+                "scope_unit": scope_unit,
+                "spawn_path": spawn_path,
+            }),
+        );
+    }
+
+    /// 0.7.0 (plan §4): one `limits/unavailable` record on the
+    /// fail-closed path (post-`prepare()` only; pre-`prepare()`
+    /// failures have no session dir and no journal). Best-effort.
+    pub fn limits_unavailable(&self, reason: &str, step: &str, detail: &str) {
+        let _ = self.append(
+            "limits/unavailable",
+            None,
+            json!({
+                "reason": reason,
+                "step": step,
+                "detail": detail,
+            }),
+        );
+    }
+
     /// 0.6.0 (ADR 0022): record one connect decision (`network/connect`).
     /// `verdict` is allow/refuse/continue; `reason` is a short
     /// machine-readable cause; `target` is the `ip:port` (or family) the
@@ -1794,6 +1831,38 @@ fn summary_for(rec: &JournalRecord) -> String {
             "lease expired ({})",
             escape_terminal(d.get("result").and_then(|v| v.as_str()).unwrap_or("?"))
         ),
+        "limits/applied" => {
+            // 0.7.0: "memory 512M cpu 0.5 pids 64 (clone3)" — only
+            // the set keys, so the line stays short.
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(m) = d.get("memory_bytes").and_then(|v| v.as_u64()) {
+                parts.push(format!("memory {m}B"));
+            }
+            if let Some(s) = d.get("swap_bytes").and_then(|v| v.as_u64()) {
+                parts.push(format!("swap {s}B"));
+            }
+            if let Some(q) = d.get("cpu_quota").and_then(|v| v.as_u64()) {
+                parts.push(format!("cpu {q}/100000us"));
+            }
+            if let Some(p) = d.get("pids").and_then(|v| v.as_u64()) {
+                parts.push(format!("pids {p}"));
+            }
+            if let Some(sp) = d.get("spawn_path").and_then(|v| v.as_str()) {
+                parts.push(format!("({sp})"));
+            }
+            escape_terminal(&parts.join(" "))
+        }
+        "limits/unavailable" => escape_terminal(&format!(
+            "{} at {}: {}",
+            d.get("reason").and_then(|v| v.as_str()).unwrap_or("?"),
+            d.get("step").and_then(|v| v.as_str()).unwrap_or("?"),
+            d.get("detail").and_then(|v| v.as_str()).unwrap_or("")
+        )),
+        "limits/oom" | "limits/pids-max" => {
+            // Block 3 records; summarised here so they are never
+            // "unrecognized" (plan §4).
+            escape_terminal(&format!("{:?}", d))
+        }
         _ if rec.kind.ends_with("/refused") => {
             let op = d.get("op").and_then(|v| v.as_str()).unwrap_or("operation");
             let reason = d.get("result").and_then(|v| v.as_str()).unwrap_or("denied");

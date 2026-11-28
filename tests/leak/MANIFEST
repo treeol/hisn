@@ -216,3 +216,14 @@ DX19: 300 KiB to a slow consumer round-trips byte-for-byte
 DX20: over-cap input to a program that closes early: the cap still trips (125, 10 bytes read)
 DX12: session stop delivers TERM to a detached exec before the sandbox ends
 DX12: journal: exec/exit cause session-stop
+LIM: session starts with limits
+LIM: ls --json reports limits and usage
+LIM: journal carries one limits/applied
+LIM: sandbox cannot see host cgroup paths
+LIM: sandbox cannot write memory.max or cgroup.procs
+LIM: fresh exec is in session/ at first observable moment
+LIM: detached exec is in session/
+LIM: in-sandbox service is in session/
+LIM: no-limits session reports null limits
+LIM: fail-closed without systemd-run: exit 125 E_LIMITS_UNAVAILABLE
+LIM: stop leaves no hisn scope

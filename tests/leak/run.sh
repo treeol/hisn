@@ -4350,6 +4350,196 @@ else
   fi
 fi
 
+# ================================================ LIM: session cgroup limits (0.7.0)
+# Mechanism S end-to-end. Every check is host-side: the sandbox cannot see
+# or write its own limits (no /sys/fs/cgroup inside), every exec/service
+# lands in session/ at its first observable moment (host-side
+# /proc/<pid>/cgroup), `ls --json` reports limits + usage, and stop
+# leaves no `hisn-*.scope` behind. systemd-run absent from PATH => exit
+# 125 E_LIMITS_UNAVAILABLE. Skips cleanly without a user manager.
+lim_systemd=1
+for t in /usr/bin/systemd-run /bin/systemd-run; do
+  [ -x "$t" ] && lim_systemd=0
+done
+if [ "$lim_systemd" != 0 ]; then
+  skip "LIM session limits" "no systemd-run on this host"
+else
+  LIM_CWD=$(new_cwd lim)
+  LIM_POL="$WORK/lim.toml"
+  write_policy "$LIM_POL" "$LIM_CWD"
+  lim_need=0
+  [ -d /sys/fs/cgroup ] || lim_need=1
+  [ -r /sys/fs/cgroup/cgroup.controllers ] || lim_need=1
+  grep -qw memory /sys/fs/cgroup/cgroup.controllers 2>/dev/null || lim_need=1
+  grep -qw pids /sys/fs/cgroup/cgroup.controllers 2>/dev/null || lim_need=1
+  grep -qw cpu /sys/fs/cgroup/cgroup.controllers 2>/dev/null || lim_need=1
+  if [ "$lim_need" != 0 ]; then
+    skip "LIM session limits" "cgroup v2 controllers not delegated on this host"
+    rm -rf "$LIM_CWD"
+  else
+    "$HISN" run --policy "$LIM_POL" --session-id "lim-$$" --memory 256M --pids 64 --detach \
+      </dev/null >"$WORK/lim.out" 2>"$WORK/lim.err" & LIM_PID=$!
+    SESSIONS+=("$LIM_PID")
+    lim_ready=0
+    for i in $(seq 1 150); do
+      "$HISN" ls --json 2>/dev/null | grep -q "lim-$$" && { lim_ready=1; break; }
+      kill -0 "$LIM_PID" 2>/dev/null || break
+      sleep 0.1
+    done
+    if [ "$lim_ready" != 1 ]; then
+      fail "LIM session starts with limits" "did not start: $(head -c 300 "$WORK/lim.err")"
+    else
+      pass "LIM session starts with limits"
+      # ls --json: effective limits + live usage.
+      LIM_LS=$("$HISN" ls --json 2>/dev/null | python3 -c '
+import json, sys
+for s in json.load(sys.stdin)["sessions"]:
+    if s["id"] == sys.argv[1]:
+        l = s.get("limits") or {}
+        u = s.get("usage") or {}
+        print(l.get("memory_bytes"), l.get("swap_bytes"), l.get("pids"), u.get("memory_current") is not None, u.get("pids_current") is not None)
+' "lim-$$")
+      case "$LIM_LS" in
+        "268435456 0 64 True True") pass "LIM ls --json reports limits and usage" ;;
+        *) fail "LIM ls --json reports limits and usage" "got [$LIM_LS]" ;;
+      esac
+      # Journal: one limits/applied, nothing else.
+      LIM_J=$("$HISN" journal --session "lim-$$" --json 2>/dev/null | python3 -c '
+import json, sys
+for line in sys.stdin:
+    r = json.loads(line)
+    if r["kind"] == "limits/applied":
+        print(r["data"].get("spawn_path"), r["data"].get("memory_bytes"), r["data"].get("pids"))
+' 2>/dev/null)
+      case "$LIM_J" in
+        "clone3 268435456 64") pass "LIM journal carries one limits/applied" ;;
+        *) fail "LIM journal carries one limits/applied" "got [$LIM_J]" ;;
+      esac
+      # Sandbox cannot see or write the cgroupfs.
+      got=$(timeout 30 "$HISN" exec --session "lim-$$" -- sh -c 'ls /sys/fs/cgroup 2>&1; echo ---; cat /proc/self/cgroup' </dev/null 2>&1)
+      # `ls` reports the missing directory (in the host locale,
+      # never an English sentence) and /proc/self/cgroup shows
+      # only the session/ root — no host path, no supervisor/.
+      LIM_CG=$(printf '%s' "$got" | grep '^0::/' | head -1)
+      case "$LIM_CG" in
+        *"/hisn-lim-$$.scope/session") pass "LIM sandbox cannot see host cgroup paths" ;;
+        *) fail "LIM sandbox cannot see host cgroup paths" "cgroup=[$LIM_CG] full=[$(printf '%s' "$got" | head -c 200)]" ;;
+      esac
+      got=$(timeout 30 "$HISN" exec --session "lim-$$" -- sh -c 'echo 1 > /sys/fs/cgroup/memory.max 2>&1; echo rc=$?; echo 1 > /sys/fs/cgroup/cgroup.procs 2>&1; echo rc=$?' </dev/null 2>&1)
+      case "$got" in
+        *"rc=1"*"rc=1"*) pass "LIM sandbox cannot write memory.max or cgroup.procs" ;;
+        *) fail "LIM sandbox cannot write memory.max or cgroup.procs" "got [$got]" ;;
+      esac
+      # Fresh exec + detached exec + in-sandbox service: all in session/
+      # at their first observable moment (host-side /proc/<pid>/cgroup).
+      LIM_SVC_CWD=$(new_cwd limsvc)
+      LIM_SVC_PROFILE="$WORK/lim-svc.toml"
+      cat >"$LIM_SVC_PROFILE" <<EOF
+version = "hisn-profile/v1"
+[policy]
+version = "hisn-policy/v1"
+session.cwd = "$LIM_SVC_CWD"
+session.network = "none"
+[limits]
+memory = "256M"
+pids = 64
+[[services]]
+name = "svc1"
+exec = ["sh", "-c", "sleep 30"]
+EOF
+      LIM6_OK=0
+      if "$HISN" run --profile "$LIM_SVC_PROFILE" --session-id "limsvc-$$" --detach \
+          </dev/null >"$WORK/limsvc.out" 2>"$WORK/limsvc.err"; then
+        sleep 1
+        LIM_SVC_PID=""
+        for p in $(pgrep -f "sleep 30" 2>/dev/null); do
+          case "$(cat /proc/$p/cgroup 2>/dev/null)" in
+            *"hisn-limsvc-$$.scope/session"*) LIM_SVC_PID=$p ;;
+          esac
+        done
+        [ -n "$LIM_SVC_PID" ] && LIM6_OK=1
+      fi
+      LIM_D_PID=""
+      if timeout 20 "$HISN" exec --detach --session "lim-$$" -- sh -c "sleep 20" \
+          </dev/null >"$WORK/lim-detach.out" 2>/dev/null; then
+        sleep 1
+        for p in $(pgrep -f "sleep 20" 2>/dev/null); do
+          case "$(cat /proc/$p/cgroup 2>/dev/null)" in
+            *"hisn-lim-$$.scope/session"*) LIM_D_PID=$p ;;
+          esac
+        done
+      fi
+      LIM_E_PID=""
+      timeout 20 "$HISN" exec --session "lim-$$" -- sh -c "sleep 20" \
+        </dev/null >"$WORK/lim-fe.out" 2>/dev/null &
+      LIM_FE_PID=$!
+      sleep 1
+      for p in $(pgrep -f "sleep 20" 2>/dev/null); do
+        case "$(cat /proc/$p/cgroup 2>/dev/null)" in
+          *"hisn-lim-$$.scope/session"*) LIM_E_PID=$p ;;
+        esac
+      done
+      kill "$LIM_FE_PID" 2>/dev/null
+      wait "$LIM_FE_PID" 2>/dev/null
+      if [ -n "$LIM_E_PID" ]; then
+        pass "LIM fresh exec is in session/ at first observable moment"
+      else
+        fail "LIM fresh exec is in session/ at first observable moment" "no session/ pid found"
+      fi
+      if [ -n "$LIM_D_PID" ]; then
+        pass "LIM detached exec is in session/"
+      else
+        fail "LIM detached exec is in session/" "no session/ pid found"
+      fi
+      if [ "$LIM6_OK" = 1 ]; then
+        pass "LIM in-sandbox service is in session/"
+      else
+        fail "LIM in-sandbox service is in session/" "no session/ pid found; see $WORK/limsvc.err"
+      fi
+      # No-limits session does not gain a scope or a limits object.
+      "$HISN" run --policy "$LIM_POL" --session-id "limnone-$$" --detach \
+        </dev/null >"$WORK/limnone.out" 2>"$WORK/limnone.err" && LIMNONE_OK=1 || LIMNONE_OK=0
+      if [ "$LIMNONE_OK" = 1 ]; then
+        LIMNONE_LS=$("$HISN" ls --json 2>/dev/null | python3 -c '
+import json, sys
+for s in json.load(sys.stdin)["sessions"]:
+    if s["id"] == sys.argv[1]:
+        print(s.get("limits") is None, s.get("usage") is None)
+' "limnone-$$")
+        case "$LIMNONE_LS" in
+          "True True") pass "LIM no-limits session reports null limits" ;;
+          *) fail "LIM no-limits session reports null limits" "got [$LIMNONE_LS]" ;;
+        esac
+      else
+        fail "LIM no-limits session starts" "$(head -c 200 "$WORK/limnone.err")"
+      fi
+      # Fail-closed: systemd-run unavailable in PATH.
+      mkdir -p "$WORK/lim-nopath"
+      for t in sh env; do
+        ln -sf "$(command -v $t)" "$WORK/lim-nopath/$t" 2>/dev/null
+      done
+      LIM_FC_OUT=$(cd "$WORK/lim-nopath" && timeout 30 env -i PATH="$WORK/lim-nopath" HOME="$HOME" \
+        "$HISN" run --policy "$LIM_POL" --session-id "limfc-$$" --memory 256M --detach 2>&1)
+      LIM_FC_RC=$?
+      case "$LIM_FC_OUT$LIM_FC_RC" in
+        *"E_LIMITS_UNAVAILABLE"*125*) pass "LIM fail-closed without systemd-run: exit 125 E_LIMITS_UNAVAILABLE" ;;
+        *) fail "LIM fail-closed without systemd-run" "rc=$LIM_FC_RC out=[$(printf '%s' "$LIM_FC_OUT" | head -c 200)]" ;;
+      esac
+      # Stop: no hisn scope is left behind.
+      "$HISN" kill --session "limsvc-$$" </dev/null >/dev/null 2>&1
+      "$HISN" kill --session "limnone-$$" </dev/null >/dev/null 2>&1
+      "$HISN" kill --session "lim-$$" </dev/null >/dev/null 2>&1
+      sleep 1
+      if systemctl --user list-units "hisn-lim-*.scope" "hisn-limsvc-*.scope" "hisn-limnone-*.scope" --no-legend 2>/dev/null | grep -q scope; then
+        fail "LIM stop leaves no hisn scope" "$(systemctl --user list-units 'hisn-lim*.scope' --no-legend 2>/dev/null | head -c 200)"
+      else
+        pass "LIM stop leaves no hisn scope"
+      fi
+    fi
+    rm -rf "$LIM_CWD" "$LIM_SVC_CWD"
+  fi
+fi
+
 # Every id in MANIFEST must produce at least one line. A missing id means
 # the test was silently dropped from the suite — FAIL. (This check stays
 # the last block: it must come after every test.)

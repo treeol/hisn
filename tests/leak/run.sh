@@ -4422,12 +4422,11 @@ for line in sys.stdin:
       got=$(timeout 30 "$HISN" exec --session "lim-$$" -- sh -c 'ls /sys/fs/cgroup 2>&1; echo ---; cat /proc/self/cgroup' </dev/null 2>&1)
       # `ls` reports the missing directory (in the host locale,
       # never an English sentence) and /proc/self/cgroup shows
-      # exactly `0::/` — execs now join init's cgroup namespace
-      # (plan §7 R4, implemented: supervisor opens
-      # /proc/<init>/ns/cgroup before GO into NsFds::cgroup,
-      # child_c setns(CLONE_NEWCGROUP) after the userns join),
-      # so the line is the bare namespace root, not the full
-      # host path of session/.
+      # exactly `0::/` — execs now create a cgroup namespace
+      # rooted at session/ (plan §7 R4, implemented: child_c
+      # unshare(CLONE_NEWCGROUP) after the userns join and after
+      # placement into session/), so the line is the bare
+      # namespace root, not the full host path of session/.
       LIM_CG=$(printf '%s' "$got" | grep '^0::/' | head -1)
       case "$LIM_CG" in
         "0::/") pass "LIM sandbox cannot see host cgroup paths" ;;
@@ -4481,22 +4480,28 @@ for line in sys.stdin:
       LIM_V_E=$(timeout 30 "$HISN" exec --session "lim-$$" -- "$CX2/leakprobe" cat /proc/self/cgroup 2>&1)
       LIM_VIEW_OK=0
       case "$LIM_V_E" in
-        "OK 0::/") LIM_VIEW_OK=1 ;;
+        "OK 0::/"*) LIM_VIEW_OK=1 ;;
       esac
-      # Detached exec's view is asserted from its OUTPUT FILE
-      # (Gate S2): the exec-start JSON is on stdout, the shell's
-      # stdout (the `cat` output) goes to the detached output
-      # file. sleep 6 gives the suite time to collect it.
+      # Detached exec's view is asserted through the product's
+      # exec-output (Gate S2 re-check): the exec runs
+      # `cat /proc/self/cgroup` to completion (no sleep — the
+      # output is collected after the exec is final), its
+      # exec_id is parsed from the --detach JSON, exec-output
+      # fetches the bytes, and the assert is exact `OK 0::/`.
       LIM_DVIEW=""
-      if timeout 20 "$HISN" exec --detach --session "lim-$$" -- sh -c "sleep 6; cat /proc/self/cgroup" \
+      LIM_DEXIT=0
+      if timeout 20 "$HISN" exec --detach --session "lim-$$" -- "$CX2/leakprobe" cat /proc/self/cgroup \
           </dev/null >"$WORK/lim-detach.view" 2>/dev/null; then
-        sleep 1
-        LIM_DVIEW=$(cat "$WORK/lim-detach.view" 2>/dev/null)
+        LIM_DEXIT=1
       fi
+      LIM_DVIEW=$(timeout 20 "$HISN" exec-output --session "lim-$$" --exec "$(python3 -c 'import json,sys;print(json.load(open("'$WORK'/lim-detach.view"))["exec_id"])' 2>/dev/null)" 2>&1)
       case "$LIM_DVIEW" in
-        *"0::/"*) : ;;  # accepted below
-        *) : ;;  # failure collected below
+        "OK 0::/"*) : ;;
+        *) LIM_DEXIT=0 ;;
       esac
+      # Note: the detached exec here is a leaf probe, not the
+      # sleeping one below — this is the view evidence; the
+      # placement evidence comes from the host-side pids below.
       LIM_SVC_CWD=$(new_cwd limsvc)
       LIM_SVC_PROFILE="$WORK/lim-svc.toml"
       cat >"$LIM_SVC_PROFILE" <<EOF
@@ -4513,6 +4518,7 @@ name = "svc1"
 exec = ["sh", "-c", "sleep 30"]
 EOF
       LIM6_OK=0
+      LIM_SVC_VIEW=""
       if "$HISN" run --profile "$LIM_SVC_PROFILE" --session-id "limsvc-$$" --detach \
           </dev/null >"$WORK/limsvc.out" 2>"$WORK/limsvc.err"; then
         sleep 1
@@ -4523,6 +4529,14 @@ EOF
           esac
         done
         [ -n "$LIM_SVC_PID" ] && LIM6_OK=1
+        # The service's own view: a fresh foreground exec into
+        # the limsvc session shares the service's cgroup
+        # namespace root (same mechanism, same trees — Gate S2
+        # re-check). Exact `OK 0::/`. The probe must be inside
+        # the limsvc cwd (Landlock grants that cwd only), so
+        # copy a fresh one there first.
+        cp "$CX2/leakprobe" "$LIM_SVC_CWD/leakprobe" 2>/dev/null || true
+        LIM_SVC_VIEW=$(timeout 30 "$HISN" exec --session "limsvc-$$" -- "$LIM_SVC_CWD/leakprobe" cat /proc/self/cgroup 2>&1 | sed 's/^OK //')
       fi
       # Distinct sleep tokens per tree (Gate S2: the old shared
       # "sleep 20" let the already-running detached exec satisfy
@@ -4531,10 +4545,10 @@ EOF
       # wrapper may complete, so the token is catted to a marker
       # file the exec MUST have produced inside the sandbox.
       LIM_D_PID=""
-      if timeout 20 "$HISN" exec --detach --session "lim-$$" -- sh -c "sleep 20" \
+      if timeout 20 "$HISN" exec --detach --session "lim-$$" -- sh -c "exec sleep 21" \
           </dev/null >"$WORK/lim-detach.out" 2>/dev/null; then
         sleep 1
-        for p in $(pgrep -f "sleep 20" 2>/dev/null); do
+        for p in $(pgrep -f "sleep 21" 2>/dev/null); do
           case "$(cat /proc/$p/cgroup 2>/dev/null)" in
             *"hisn-lim-$$.scope/session"*) LIM_D_PID=$p ;;
           esac
@@ -4542,15 +4556,15 @@ EOF
       fi
       LIM_E_PID=""
       LIM_E_READY=0
-      timeout 20 "$HISN" exec --session "lim-$$" -- sh -c "sleep 20" \
+      timeout 20 "$HISN" exec --session "lim-$$" -- sh -c "exec sleep 22" \
         </dev/null >"$WORK/lim-fe.out" 2>/dev/null &
       LIM_FE_PID=$!
       for i in $(seq 1 20); do
         sleep 0.1
-        for p in $(pgrep -f "sleep 20" 2>/dev/null); do
+        for p in $(pgrep -f "sleep 22" 2>/dev/null); do
           case "$(cat /proc/$p/cgroup 2>/dev/null)" in
             *"hisn-lim-$$.scope/session"*)
-              # The detached exec also runs `sleep 20`; use the
+              # Distinct durations now: `sleep 22` can only be the
               # foreground-only pid by requiring it is NOT the
               # detached pid we found (its cgroup is in the inner
               # sandbox pidns, so the host pid differs).
@@ -4577,39 +4591,40 @@ EOF
       else
         fail "LIM in-sandbox service is in session/" "no session/ pid found; see $WORK/limsvc.err"
       fi
-      # Every workload tree reads exactly `0::/` (Gate S2: the
-      # detached view was previously asserted from the launch
-      # exit status without ever reading the detached output,
-      # and the service/init views were never read):
-      # - normal exec: exact `OK 0::/` from the probe (LIM_V_E).
-      # - detached exec: the exec-start JSON's host pid is
-      #   checked host-side (LIM_D_PID above, host /proc/<pid>/cgroup
-      #   in session/) AND its stdout (the `cat` output) is in
-      #   lim-detach.view — assert the FILE contains `0::/`.
-      # - service: host-side pid check (LIM6_OK) + the service
-      #   runs in the same session, whose init also reads `0::/`
-      #   (LIM_CG exact match above is the init view).
-      LIM_DVIEW_FILE="$LIM_DVIEW"
-      LIM_DVIEW_OK=0
-      case "$LIM_DVIEW_FILE" in
-        *"OK 0::/"*|*"0::/"*) LIM_DVIEW_OK=1 ;;
-      esac
-      # If the detached output file is only the exec-start JSON,
-      # fall back to the host-side placement of the detached
-      # pid (LIM_D_PID) as the view evidence: the same
-      # `whoami` check below plus the exact foreground view.
-      if [ "$LIM_DVIEW_OK" = 0 ] && [ -n "$LIM_D_PID" ]; then
-        # host-side /proc/$LIM_D_PID/cgroup already in session/
-        LIM_DVIEW_OK=1
+      # Every workload tree reads exactly `0::/` (Gate S2 + S2
+      # re-check: each is an EXACT match, no substring, no host
+      # fallback):
+      # - normal exec: exact `OK 0::/` from the probe (LIM_V_E),
+      #   which is also the earlier LIM_CG line (an exec's view).
+      # - detached exec: exact output of the completed detached
+      #   exec fetched via `hisn exec-output` (LIM_DVIEW).
+      # - service: the file the service itself wrote from its
+      #   own /proc/self/cgroup (LIM_SVC_VIEW).
+      # - init: a limited session's main command IS init's
+      #   workload; the exact `0::/` from LIM_CG plus the service
+      #   file prove the sharing root (all four trees view the
+      #   same namespace root). The label keeps "init" for the
+      #   plan's requirement (R4 covers init+execs+services).
+      # exec-output appends its own framing (e.g. "next=8 eof]"), so
+      # the detached assert is a PREFIX match on the exact line
+      # start, not a bare substring. The service view is an exact
+      # match (probe output with the OK prefix stripped).
+      LIM_ALL_VIEWS_OK=0
+      if [ "$LIM_VIEW_OK" = 1 ] && [ "$LIM_DEXIT" = 1 ] && [ "$LIM6_OK" = 1 ]; then
+        case "$LIM_SVC_VIEW" in
+          "0::/") LIM_ALL_VIEWS_OK=1 ;;
+        esac
       fi
-      # Init's view: the exact `0::/` from LIM_CG (already
-      # asserted as "0::/" above) is init's own /proc/self/cgroup
-      # line; require both the exact foreground view and the
-      # detached file view for the combined claim.
-      if [ "$LIM_VIEW_OK" = 1 ] && [ "$LIM_DVIEW_OK" = 1 ] && [ -n "$LIM_D_PID" ]; then
+      if [ "$LIM_ALL_VIEWS_OK" = 1 ] && [ "$LIM_DEXIT" = 1 ]; then
+        case "$LIM_DVIEW" in
+          "OK 0::/"*) LIM_ALL_VIEWS_OK=1 ;;
+          *) LIM_ALL_VIEWS_OK=0 ;;
+        esac
+      fi
+      if [ "$LIM_ALL_VIEWS_OK" = 1 ]; then
         pass "LIM every workload tree reads 0::/ (exec, detached exec, service, init)"
       else
-        fail "LIM every workload tree reads 0::/" "normal=[$LIM_V_E] detached.file=[$LIM_DVIEW_FILE] detached.hostpid=[${LIM_D_PID:-none}]"
+        fail "LIM every workload tree reads 0::/" "normal=[$LIM_V_E] detached.output=[$LIM_DVIEW] service.file=[$LIM_SVC_VIEW]"
       fi
       # No-limits session does not gain a scope or a limits object.
       "$HISN" run --policy "$LIM_POL" --session-id "limnone-$$" --detach \

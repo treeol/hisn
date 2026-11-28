@@ -522,6 +522,38 @@ impl ExecClient {
             return Err(internal("exec helper exited".into()));
         }
         let reply = String::from_utf8_lossy(&buf[..r.len]).into_owned();
+        // Distinguish a clean, correlated refusal from an ambiguous
+        // one before deciding whether the channel is still in sync.
+        // A correlated `err <id> <msg>` reply (helper_loop format:
+        // "err bad request line", "err <id> ...") proves the helper
+        // consumed exactly this request and sent nothing else, so
+        // the channel is in sync and must NOT be poisoned: a later
+        // exec must still reach the helper. Poisoning on every
+        // refusal made one bad request (e.g. a truncated control
+        // line, or a fork that happened to miss) permanently break
+        // every later exec in the same session — a correctness bug
+        // surfaced by the 0.7.0 panel review. Only timeout, EOF,
+        // garbage, or an uncorrelatable reply poisons the channel.
+        if let Some(msg) = reply.strip_prefix("err ") {
+            let body = msg.trim_start();
+            // Correlated form: the id we sent, then the message.
+            // Bare "err bad request line" (no id) is also a clean
+            // refusal: the helper read exactly one request and
+            // answered it, so the next recv can only be our next
+            // request's reply. Both keep the channel.
+            let correlated = body
+                .split_once(' ')
+                .map(|(their_id, _)| their_id.trim() == id.to_string())
+                .unwrap_or(false);
+            let bare = body == "bad request line";
+            if correlated || bare {
+                return Err(internal(format!("exec helper refused: {body}")));
+            }
+            // Uncorrelated refusal: the reply cannot be tied to
+            // this request — poison, as before.
+            *guard = None;
+            return Err(internal(format!("exec helper refused: {body}")));
+        }
         let Some(rest) = reply.strip_prefix("ok ") else {
             *guard = None; // could be a stale reply to an earlier request
             return Err(internal(format!(
@@ -2064,6 +2096,50 @@ mod tests {
             .err()
             .unwrap();
         assert!(matches!(e, SpawnError::Internal(m) if m.contains("truncated")));
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn a_failed_spawn_does_not_poison_the_exec_channel() {
+        // Regression: hand_over used to set chan = None on ANY
+        // refusal, so one failed exec (a correlated `err`) broke
+        // every later exec in the same session. A failed exec must
+        // be followed by a working one on the same ExecClient.
+        let (sup, helper) = sys::socketpair_seqpacket().unwrap();
+        let t = std::thread::spawn(move || {
+            let mut buf = vec![0u8; 64 * 1024];
+            // Request 1: correlated refusal.
+            let r = sys::recv_with_fds(helper.as_raw_fd(), &mut buf).unwrap();
+            let id = parse_helper_line(&buf[..r.len]).expect("id prefix").0;
+            let raw = format!("err {id} bad request");
+            sys::send_with_fds(helper.as_raw_fd(), raw.as_bytes(), &[]).unwrap();
+            drop(r);
+            // Request 2: the helper must still be reachable, and
+            // must answer with a normal ok (and a started program
+            // on the status socket).
+            let r = sys::recv_with_fds(helper.as_raw_fd(), &mut buf).unwrap();
+            let (id, _) = parse_helper_line(&buf[..r.len]).expect("id prefix");
+            let mut fds = r.fds;
+            let status = fds.pop().expect("status fd");
+            let raw = format!("ok {id} 1");
+            sys::send_with_fds(helper.as_raw_fd(), raw.as_bytes(), &[]).unwrap();
+            sys::send_all(status.as_raw_fd(), b"P 7\n").unwrap();
+            std::mem::forget(status);
+        });
+        let c = ExecClient::new(sup);
+        let e = c
+            .spawn(&a_spec(), stdio3(), Duration::from_secs(5))
+            .err()
+            .unwrap();
+        assert!(
+            matches!(e, SpawnError::Internal(m) if m.contains("bad request")),
+            "{e:?}"
+        );
+        // The second, successful spawn reuses the same channel.
+        let sp = c
+            .spawn(&a_spec(), stdio3(), Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(sp.pid, 7);
         t.join().unwrap();
     }
 

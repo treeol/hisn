@@ -544,7 +544,7 @@ impl ExecClient {
         // Distinguish a clean, correlated refusal from an ambiguous
         // one before deciding whether the channel is still in sync.
         // A correlated `err <id> <msg>` reply (helper_loop format:
-        // "err bad request line", "err <id> ...") proves the helper
+        // "err <id> ...", "err <id> fork: ...") proves the helper
         // consumed exactly this request and sent nothing else, so
         // the channel is in sync and must NOT be poisoned: a later
         // exec must still reach the helper. Poisoning on every
@@ -2195,14 +2195,56 @@ mod tests {
             matches!(&e, SpawnError::Internal(m) if m.contains("some other request")),
             "{e:?}"
         );
+        // Gate SP re-check #2: assert "earlier failure" (the
+        // poisoned-channel message), NOT just "unreachable": a
+        // broken-pipe on an unpoisoned channel also contains
+        // "unreachable", so the weaker check would false-pass.
         let e2 = c
             .spawn(&a_spec(), stdio3(), Duration::from_secs(5))
             .err()
             .unwrap();
         assert!(
-            matches!(&e2, SpawnError::Internal(m) if m.contains("unreachable")),
+            matches!(&e2, SpawnError::Internal(m) if m.contains("earlier failure")),
             "{e2:?}"
         );
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn a_fork_failure_does_not_poison_the_exec_channel() {
+        // Gate SP: the headline case — a correlated
+        // `err <id> fork: ...` (what helper_loop now emits on a
+        // transient EAGAIN from pids.max) must keep the channel.
+        let (sup, helper) = sys::socketpair_seqpacket().unwrap();
+        let t = std::thread::spawn(move || {
+            let mut buf = vec![0u8; 64 * 1024];
+            let r = sys::recv_with_fds(helper.as_raw_fd(), &mut buf).unwrap();
+            let id = parse_helper_line(&buf[..r.len]).expect("id prefix").0;
+            let raw = format!("err {id} fork: Resource temporarily unavailable");
+            sys::send_with_fds(helper.as_raw_fd(), raw.as_bytes(), &[]).unwrap();
+            drop(r);
+            let r = sys::recv_with_fds(helper.as_raw_fd(), &mut buf).unwrap();
+            let (id, _) = parse_helper_line(&buf[..r.len]).expect("id prefix");
+            let mut fds = r.fds;
+            let status = fds.pop().expect("status fd");
+            let raw = format!("ok {id} 1");
+            sys::send_with_fds(helper.as_raw_fd(), raw.as_bytes(), &[]).unwrap();
+            sys::send_all(status.as_raw_fd(), b"P 7\n").unwrap();
+            std::mem::forget(status);
+        });
+        let c = ExecClient::new(sup);
+        let e = c
+            .spawn(&a_spec(), stdio3(), Duration::from_secs(5))
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&e, SpawnError::Internal(m) if m.contains("fork:")),
+            "{e:?}"
+        );
+        let sp = c
+            .spawn(&a_spec(), stdio3(), Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(sp.pid, 7);
         t.join().unwrap();
     }
 
@@ -2231,7 +2273,7 @@ mod tests {
                 .err()
                 .unwrap();
             assert!(
-                matches!(&e2, SpawnError::Internal(m) if m.contains("unreachable")),
+                matches!(&e2, SpawnError::Internal(m) if m.contains("earlier failure")),
                 "{raw:?}: {e2:?}"
             );
             t.join().unwrap();

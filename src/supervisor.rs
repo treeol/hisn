@@ -3662,20 +3662,29 @@ fn run_limits_scoped(
     // Gate B2 (second round): keep the caller's real stderr open
     // under a high fd so the inner supervisor can restore it onto
     // fd 2 after startup (foreground sessions must see stderr).
-    // Dup before the spool replaces fd 2 in the child.
-    let orig_stderr = unsafe { libc::dup(2) };
-    if orig_stderr < 0 {
-        if let Some(p) = &env_tmp {
-            let _ = std::fs::remove_file(p);
+    // Dup before the spool replaces fd 2 in the child. Detached
+    // sessions get NO orig_stderr: their stdio is redirected to
+    // supervisor.log by report_ready, and re-holding the caller's
+    // tty/pipe would defeat --detach (fd-ownership review).
+    let orig_stderr: Option<OwnedFd> = if args.detach {
+        None
+    } else {
+        let fd = unsafe { libc::dup(2) };
+        if fd < 0 {
+            if let Some(p) = &env_tmp {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(io::Error::last_os_error()).context("duplicating stderr for inner restore");
         }
-        return Err(io::Error::last_os_error()).context("duplicating stderr for inner restore");
-    }
+        // SAFETY: fresh dup that we own; `OwnedFd` closes it on
+        // every parent path (success and failure).
+        Some(unsafe { OwnedFd::from_raw_fd(fd) })
+    };
     // SAFETY: fork before any threads exist (the supervisor starts
     // them later); the child only execs systemd-run.
     let child = unsafe { libc::fork() };
     if child < 0 {
-        // SAFETY: closing our own dup.
-        unsafe { libc::close(orig_stderr) };
+        drop(orig_stderr);
         if let Some(p) = &env_tmp {
             let _ = std::fs::remove_file(p);
         }
@@ -3698,50 +3707,54 @@ fn run_limits_scoped(
             // inherits the parent's group and is never its leader
             // unless the parent was. Tolerate EPERM either way.)
             unsafe { libc::setsid() };
-            // Gate B2 (F2) root cause: `close_all_except` must
-            // never close a descriptor that is still owned by a
-            // live `OwnedFd` — Rust aborts ("IO Safety violation:
-            // owned file descriptor already closed") when its
-            // destructor finds a closed fd. Extract the read-end
-            // numbers, forget the wrappers (destructors would
-            // double-close), then close the read ends BY HAND
-            // after close_all_except.
-            let hs_rd = hs_read.as_raw_fd();
-            let er_rd = err_read.as_raw_fd();
-            std::mem::forget(hs_read);
-            std::mem::forget(err_read);
+            // Fd-ownership review: `close_all_except` closes
+            // every fd >= 3 not in `keep` (close_range from 3).
+            // The two pipe read ends are NOT in `keep`, so they are
+            // already closed by that call. Dropping their OwnedFds
+            // BEFORE it is the correct order: the drop closes
+            // them normally and close_all_except then finds
+            // nothing to do. No `mem::forget`, no second close.
+            drop(hs_read);
+            drop(err_read);
+            // The lock fd and the caller's --ready-fd are kept
+            // open across this close: `lock` is the supervisor's
+            // hold on the per-id lock, `ready_fd` is relayed by
+            // report_ready. The caller's fd digits are also kept
+            // only when >= 3 (close_all_except filters < 3 out
+            // anyway, and the 0-2 reopen below would clobber a
+            // stdio-numbered caller fd).
             let mut keep: Vec<i32> = vec![
                 hs_write.as_raw_fd(),
                 lock.as_raw_fd(),
                 err_write.as_raw_fd(),
-                orig_stderr,
             ];
+            if let Some(os) = &orig_stderr {
+                keep.push(os.as_raw_fd());
+            }
             if let Some(rfd) = args.ready_fd {
-                keep.push(rfd);
+                if rfd >= 3 {
+                    keep.push(rfd);
+                }
             }
             sys::close_all_except(&keep);
-            // SAFETY: close the two read ends by hand (they are
-            // raw numbers now; the OwnedFds are already forgotten).
-            unsafe {
-                libc::close(hs_rd);
-                libc::close(er_rd);
-            }
             // SAFETY: fds 0-2 reopened from /dev/null (same as
-            // run_detached's fork child); orig_stderr survives
-            // as the extra fd for run_inner's restore, but fd 2
-            // itself goes to the spool below.
+            // run_detached's fork child). Never clobbers a kept
+            // fd >= 3: only 0, 1, 2 are closed here, and every
+            // OwnedFd above is >= 3 because the launcher opened
+            // fds with 0/1/2 already taken (dup(2) of a closed
+            // fd 2 fails earlier, before fork).
             unsafe {
                 let _ = libc::close(0);
                 let _ = libc::close(1);
                 let _ = libc::close(2);
                 let r = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
-                if r > 0 {
-                    libc::dup2(r, 0);
-                    libc::close(r);
-                }
-                let w = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY);
-                if w >= 0 {
-                    if w != 1 {
+                if r >= 0 {
+                    if r != 0 {
+                        libc::dup2(r, 0);
+                        libc::close(r);
+                    }
+                    let w = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY);
+                    if w >= 0 && w != 1 {
                         libc::dup2(w, 1);
                         libc::close(w);
                     }
@@ -3763,12 +3776,15 @@ fn run_limits_scoped(
         // only while startup is in flight (the handshake read
         // end was closed by the detach branch or the foreground
         // else-branch above).
-        // SAFETY: dup2 the spool write end onto fd 2.
+        // SAFETY: dup2 the spool write end onto fd 2. The high
+        // copy is then forgotten: exec replaces our image, and
+        // if exec fails we `_exit` — no destructor runs either way.
         unsafe {
             if err_write.as_raw_fd() != 2 {
                 libc::dup2(err_write.as_raw_fd(), 2);
             }
         }
+        std::mem::forget(err_write);
         let unit_arg = format!("--unit={unit}");
         let self_exe_s = self_exe.to_string_lossy().into_owned();
         let c_strings: Vec<std::ffi::CString> = [
@@ -3789,7 +3805,10 @@ fn run_limits_scoped(
             b"--ready-fd".to_vec(),
             hs_write.as_raw_fd().to_string().into_bytes(),
             b"--orig-stderr-fd".to_vec(),
-            orig_stderr.to_string().into_bytes(),
+            orig_stderr.as_ref().map_or_else(
+                || b"-1".to_vec(),
+                |os| os.as_raw_fd().to_string().into_bytes(),
+            ),
             b"--verbose".to_vec(),
             verbose.to_string().into_bytes(),
         ]
@@ -3819,6 +3838,9 @@ fn run_limits_scoped(
     }
     drop(hs_write);
     // Parent: read exactly one handshake line ("ready" or "error …").
+    // The parent never closes `orig_stderr` early: the `OwnedFd`
+    // drops it on every exit path below (the inner supervisor owns
+    // its inherited copy).
     let line = read_line_from(&hs_read);
     drop(hs_read);
     let first = line.lines().next().unwrap_or("").trim().to_owned();
@@ -3910,7 +3932,9 @@ fn read_line_from(fd: &OwnedFd) -> String {
         if now >= deadline {
             break;
         }
-        let ms = (deadline - now).as_millis().min(1000) as libc::c_int;
+        // `.max(1)`: the last millisecond must not become a
+        // 0-timeout busy-spin (fd-ownership review).
+        let ms = (deadline - now).as_millis().min(1000).max(1) as libc::c_int;
         let mut p = [libc::pollfd {
             fd: fd.as_raw_fd(),
             events: libc::POLLIN,
@@ -3928,9 +3952,18 @@ fn read_line_from(fd: &OwnedFd) -> String {
         if r == 0 {
             continue; // timeout slice; re-check deadline
         }
-        // SAFETY: read on our own fd.
+        // SAFETY: read on our own fd. EINTR retries (signals
+        // must not masquerade as EOF); any other error or a
+        // real EOF ends the read.
         let n = unsafe { libc::read(fd.as_raw_fd(), tmp.as_mut_ptr() as *mut _, tmp.len()) };
-        if n <= 0 {
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break;
+        }
+        if n == 0 {
             break;
         }
         buf.extend_from_slice(&tmp[..n as usize]);
@@ -4271,6 +4304,34 @@ pub fn run_inner(a: crate::cli::SupervisorInnerArgs) -> Result<i32> {
     // run_supervisor_with_ready. Since `prepared` here is
     // already computed, pass it through.
     let (uid, _gid, _username) = getids(a.verbose);
+    // Fd validation FIRST (fd-ownership review): before any
+    // error path runs. `ready_fd` must be an open fd >= 3, and
+    // `orig_stderr_fd` must not alias it — otherwise the
+    // stderr restore would close the handshake fd from under
+    // its `OwnedFd`. Hand-invoked `__supervisor-inner` with a
+    // bogus fd fails here, before any fd is wrapped.
+    let fd_open = |fd: i32| fd >= 3 && unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0;
+    if !fd_open(a.ready_fd) {
+        return Err(anyhow!(
+            "{}: invalid --ready-fd {} (must be an open fd >= 3)",
+            crate::limits::E_LIMITS_UNAVAILABLE,
+            a.ready_fd
+        ));
+    }
+    if a.orig_stderr_fd >= 3 && !fd_open(a.orig_stderr_fd) {
+        return Err(anyhow!(
+            "{}: invalid --orig-stderr-fd {} (must be an open fd >= 3)",
+            crate::limits::E_LIMITS_UNAVAILABLE,
+            a.orig_stderr_fd
+        ));
+    }
+    if a.orig_stderr_fd >= 3 && a.orig_stderr_fd == a.ready_fd {
+        return Err(anyhow!(
+            "{}: --orig-stderr-fd {} aliases --ready-fd",
+            crate::limits::E_LIMITS_UNAVAILABLE,
+            a.orig_stderr_fd
+        ));
+    }
     // Gate B2 (second round): only runs that pass the cgroup
     // and fd checks reach here; early failures are written to
     // the handshake pipe by run_supervisor_with_ready's dup
@@ -4279,12 +4340,10 @@ pub fn run_inner(a: crate::cli::SupervisorInnerArgs) -> Result<i32> {
     // ourselves so the launcher fails closed with the real
     // message, not "exited before ready".
     let fail_early = |msg: String| -> Result<i32> {
-        // SAFETY: write to our inherited handshake fd.
-        if a.ready_fd >= 3 {
-            let line = format!("error {msg}\n");
-            unsafe {
-                libc::write(a.ready_fd, line.as_ptr() as *const _, line.len());
-            }
+        // SAFETY: write to our validated handshake fd.
+        let line = format!("error {msg}\n");
+        unsafe {
+            libc::write(a.ready_fd, line.as_ptr() as *const _, line.len());
         }
         Err(anyhow!(msg))
     };
@@ -4319,19 +4378,10 @@ pub fn run_inner(a: crate::cli::SupervisorInnerArgs) -> Result<i32> {
             a.session_id
         ));
     }
-    // Gate B2 (second round): validate the handshake fd before
-    // wrapping it in an OwnedFd (a negative or stdio fd handed in
-    // by hand would be UB / close stdio).
-    if a.ready_fd < 3 {
-        return fail_early(format!(
-            "{}: invalid --ready-fd {} (must be >= 3)",
-            crate::limits::E_LIMITS_UNAVAILABLE,
-            a.ready_fd
-        ));
-    }
-    // SAFETY: the fd number came from the launcher through two
-    // execs; it is the handshake pipe write end. We take ownership
-    // so it closes when the supervisor exits.
+    // SAFETY: the fd number was validated open above and came
+    // from the launcher through two execs; it is the handshake
+    // pipe write end. We take ownership so it closes when the
+    // supervisor exits.
     let ready_fd = unsafe { OwnedFd::from_raw_fd(a.ready_fd) };
     // Gate B2 (second round): restore the caller's real stderr
     // onto fd 2 (the launcher dup'ed it before replacing fd 2 with
@@ -5257,17 +5307,16 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
     // Gate B2 (second round): for limits sessions the AFTER read
     // must come from session/ too (like the baseline) — the old
     // code read the supervisor's own cgroup and compared two
-    // different counters.
-    let oom_after = if limits.is_requested() {
-        match crate::limits::own_cgroup_subpath() {
-            Ok(sub) => read_oom_kill(
-                &std::path::PathBuf::from("/sys/fs/cgroup")
-                    .join(&sub)
-                    .join("session")
-                    .join("memory.events"),
-            ),
-            Err(_) => read_oom_kill(&own_memory_events_path()),
-        }
+    // different counters. Fd-ownership review: read through
+    // `session_cgroup_fd` (the same dirfd as the baseline),
+    // never through a reconstructed path — `own_cgroup_subpath()`
+    // names the scope, and `session/` hangs off the supervisor's
+    // own cgroup sibling, so a path join can silently miss.
+    let oom_after = if let Some(cg) = &session_cgroup_fd {
+        read_oom_kill(
+            &std::path::PathBuf::from("/proc/self/fd")
+                .join(format!("{}/memory.events", cg.as_raw_fd())),
+        )
     } else {
         read_oom_kill(&own_memory_events_path())
     };
@@ -5713,7 +5762,16 @@ fn start_namespaces(
                 return Err(e);
             }
         };
-    let is_dir = fs::File::from(root.try_clone()?)
+    let root_clone = match root.try_clone() {
+        Ok(f) => f,
+        Err(e) => {
+            if moved && let Some(cg) = cgroup_session {
+                let _ = crate::limits::kill_session(cg);
+            }
+            return Err(anyhow::Error::from(e).context("duplicating sandbox root fd"));
+        }
+    };
+    let is_dir = fs::File::from(root_clone)
         .metadata()
         .is_ok_and(|m| m.is_dir());
     if !is_dir {

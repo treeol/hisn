@@ -402,6 +402,12 @@ pub fn cleanup_stale(roots: &[PathBuf], uid: u32) {
         // session id (the scope cgroup is `hisn-<id>.scope`).
         let scope_dir = find_scope_dir(id);
         let Some(scope_dir) = scope_dir else {
+            // Unknown cgroup layout (not
+            // user@UID.service/app.slice): never guess —
+            // skip without stopping or removing anything.
+            // A leftover scope is harmless; a wrong rmdir
+            // or stop is not.
+            tracing::info!("stale limits scope {unit}: unknown cgroup layout, skipped");
             continue;
         };
         let sup = scope_dir.join("supervisor");
@@ -493,6 +499,15 @@ fn unit_older_than_monotonic(systemctl: &Path, unit: &str, grace_secs: u64) -> b
 /// `hisn-<id>.scope` under `/sys/fs/cgroup` (one level under the
 /// transient's parent; we walk the slice dirs we can see).
 fn find_scope_dir(id: &str) -> Option<PathBuf> {
+    find_scope_dir_in(id, Path::new(CGROUP_ROOT))
+}
+
+/// The testable core of [`find_scope_dir`]: searches ONLY the
+/// two layouts a transient user scope is known to live under
+/// (`user.slice/user@<uid>.service/{app,session}.slice/`).
+/// When neither layout exists — e.g. a cgroup tree the host
+/// reorganised — it returns `None`.
+pub fn find_scope_dir_in(id: &str, root: &Path) -> Option<PathBuf> {
     let want = format!("hisn-{id}.scope");
     // The transient scope lives under
     // user.slice/user@<uid>.service/app.slice/ (Block 0 probe).
@@ -501,8 +516,8 @@ fn find_scope_dir(id: &str) -> Option<PathBuf> {
     // never matches on standard systemd hosts.
     let uid = rustix::process::getuid().as_raw();
     let mut bases = vec![
-        Path::new(CGROUP_ROOT).join(format!("user.slice/user@{uid}.service/app.slice")),
-        Path::new(CGROUP_ROOT).join(format!("user.slice/user@{uid}.service/session.slice")),
+        root.join(format!("user.slice/user@{uid}.service/app.slice")),
+        root.join(format!("user.slice/user@{uid}.service/session.slice")),
     ];
     // Also the direct child case.
     while let Some(base) = bases.pop() {
@@ -1200,5 +1215,50 @@ mod tests {
         // list-units columns are UNIT LOAD ACTIVE SUB DESCRIPTION:
         // there is NO timestamp column (Gate B2); the age gate now
         // reads ActiveEnterTimestampMonotonic per unit instead.
+    }
+
+    #[test]
+    fn stale_cleanup_skips_unknown_cgroup_layout() {
+        // find_scope_dir_in searches ONLY the two known
+        // layouts. A tree without those — or with the unit
+        // in a different layout — yields None.
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        assert!(find_scope_dir_in("abc", root).is_none());
+
+        // Foreign layout: the unit exists, but NOT under
+        // user@UID.service/app.slice.
+        let uid = rustix::process::getuid().as_raw();
+        let foreign = root.join("custom.slice");
+        std::fs::create_dir_all(foreign.join("hisn-abc.scope")).unwrap();
+        assert!(find_scope_dir_in("abc", root).is_none());
+
+        // Wrong uid's layout: never claimed.
+        let wrong = root.join(format!("user.slice/user@{}.service/app.slice", uid + 1));
+        std::fs::create_dir_all(&wrong).unwrap();
+        std::fs::create_dir_all(wrong.join("hisn-abc.scope")).unwrap();
+        assert!(find_scope_dir_in("abc", root).is_none());
+
+        // Known layout: found (both app.slice and session.slice).
+        let app = root.join(format!("user.slice/user@{uid}.service/app.slice"));
+        std::fs::create_dir_all(&app).unwrap();
+        let target = app.join("hisn-abc.scope");
+        std::fs::create_dir_all(&target).unwrap();
+        assert_eq!(find_scope_dir_in("abc", root), Some(target));
+    }
+
+    #[test]
+    fn cleanup_stale_makes_no_destructive_call_without_systemctl() {
+        // When systemctl is unfindable the function returns
+        // before any Command is spawned — the worst case is a
+        // leaked stale scope, never a wrongly stopped unit.
+        // (find_systemd_tool probes fixed paths only, so
+        // this is `None` exactly on hosts without systemd.)
+        if find_systemd_tool("systemctl").is_none() {
+            let d = tempfile::tempdir().unwrap();
+            cleanup_stale(&[d.path().to_path_buf()], 1000);
+            // Reaching here without a panic or side effect
+            // is the assertion.
+        }
     }
 }

@@ -105,8 +105,10 @@ pub struct SupervisorInnerArgs {
     #[arg(long, value_name = "FD")]
     pub ready_fd: i32,
     /// The caller's real stderr fd (dup'ed by the launcher), for
-    /// restoring onto fd 2 after startup (Gate B2 round 2).
-    #[arg(long, value_name = "FD")]
+    /// restoring onto fd 2 after startup (Gate B2 round 2). `-1`
+    /// for detached sessions: report_ready redirects stdio to
+    /// supervisor.log instead (fd-ownership review, 8f401e1).
+    #[arg(long, value_name = "FD", allow_hyphen_values = true)]
     pub orig_stderr_fd: i32,
     /// Global verbosity, forwarded by the launcher.
     #[arg(long, default_value_t = 0)]

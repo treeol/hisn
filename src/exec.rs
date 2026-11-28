@@ -502,21 +502,32 @@ impl ExecClient {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut line = format!("{id} ").into_bytes();
         line.extend_from_slice(body);
-        sys::send_with_fds(ch.as_raw_fd(), &line, fds)
-            .map_err(|e| internal(format!("exec helper unreachable: {e}")))?;
+        sys::send_with_fds(ch.as_raw_fd(), &line, fds).map_err(|e| {
+            // A send error after the request was (partially) sent
+            // leaves reply state ambiguous: poison, like a timeout.
+            *guard = None;
+            internal(format!("exec helper unreachable: {e}"))
+        })?;
         let mut p = [libc::pollfd {
             fd: ch.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         }];
-        let ready = sys::poll(&mut p, 5_000).map_err(|e| internal(e.to_string()))?;
+        let ready = sys::poll(&mut p, 5_000).map_err(|e| {
+            // The request was already sent: a reply may still arrive
+            // and be misread as the next request's answer.
+            *guard = None;
+            internal(e.to_string())
+        })?;
         if ready == 0 {
             *guard = None; // the reply may still arrive later: poisoned
             return Err(internal("exec helper did not answer".into()));
         }
         let mut buf = [0u8; 512];
-        let r = sys::recv_with_fds(ch.as_raw_fd(), &mut buf)
-            .map_err(|e| internal(format!("exec helper: {e}")))?;
+        let r = sys::recv_with_fds(ch.as_raw_fd(), &mut buf).map_err(|e| {
+            *guard = None;
+            internal(format!("exec helper: {e}"))
+        })?;
         if r.len == 0 {
             *guard = None;
             return Err(internal("exec helper exited".into()));
@@ -537,29 +548,34 @@ impl ExecClient {
         if let Some(msg) = reply.strip_prefix("err ") {
             let body = msg.trim_start();
             // Correlated form: the id we sent, then the message.
-            // Bare "err bad request line" (no id) is also a clean
-            // refusal: the helper read exactly one request and
-            // answered it, so the next recv can only be our next
-            // request's reply. Both keep the channel.
+            // Only this proves the helper consumed exactly this
+            // request and sent nothing else, so the channel is in
+            // sync and must NOT be poisoned. Bare refusals (no id:
+            // "err bad request line", "err fork: ..."), wrong ids,
+            // and bare "err <id>" with no message are all
+            // uncorrelatable: the reply cannot be tied to a single
+            // outstanding request, so the channel may already be
+            // out of phase and is poisoned, exactly as before this
+            // fix (Gate SP re-check: the bare exemption was
+            // unsafe, and the fork-failure format now carries the
+            // id, so no bare exemption is needed).
             let correlated = body
                 .split_once(' ')
-                .map(|(their_id, _)| their_id.trim() == id.to_string())
+                .and_then(|(their_id, rest)| {
+                    (their_id.trim().parse::<u64>().ok() == Some(id))
+                        .then_some(rest.trim_start())
+                })
+                .map(|rest| !rest.is_empty())
                 .unwrap_or(false);
-            let bare = body == "bad request line";
-            if correlated || bare {
+            if correlated {
                 return Err(internal(format!("exec helper refused: {body}")));
             }
-            // Uncorrelated refusal: the reply cannot be tied to
-            // this request — poison, as before.
             *guard = None;
             return Err(internal(format!("exec helper refused: {body}")));
         }
         let Some(rest) = reply.strip_prefix("ok ") else {
             *guard = None; // could be a stale reply to an earlier request
-            return Err(internal(format!(
-                "exec helper refused: {}",
-                reply.strip_prefix("err ").unwrap_or(&reply)
-            )));
+            return Err(internal(format!("exec helper refused: {reply}")));
         };
         // Correlate: the id must match this request. 0.7.0: the
         // reply may carry a third field, the placement path the
@@ -572,12 +588,17 @@ impl ExecClient {
         // truthful correction if `clone3` was recorded but the
         // helper fell back to self-move.
         match rest.split_once(' ') {
-            Some((their_id, cpid)) if their_id.trim() == id.to_string() => {
+            Some((their_id, cpid)) if their_id.trim().parse::<u64>().ok() == Some(id) => {
                 let mut it = cpid.split_whitespace();
                 let pid_str = it.next().unwrap_or("");
-                let pid = pid_str
-                    .parse()
-                    .map_err(|_| internal(format!("bad helper reply {reply:?}")))?;
+                let pid = pid_str.parse().map_err(|_| {
+                    // A correlated id but an unparsable payload is
+                    // still garbage: the helper answered, but we
+                    // cannot trust what it said — poison, like any
+                    // other ambiguity.
+                    *guard = None;
+                    internal(format!("bad helper reply {reply:?}"))
+                })?;
                 let path = it.next().map(str::to_owned);
                 Ok((pid, path))
             }
@@ -912,7 +933,7 @@ fn helper_loop(chan: &OwnedFd, ctx: &ExecContext) -> io::Result<()> {
                     (
                         id,
                         if pid < 0 {
-                            format!("err fork: {}", io::Error::last_os_error())
+                            format!("err {id} fork: {}", io::Error::last_os_error())
                         } else {
                             let sp = spawn_path.unwrap_or("none");
                             format!("ok {id} {pid} {sp}")
@@ -2141,6 +2162,72 @@ mod tests {
             .unwrap();
         assert_eq!(sp.pid, 7);
         t.join().unwrap();
+    }
+
+    #[test]
+    fn an_uncorrelated_refusal_still_poisons_the_exec_channel() {
+        // Gate SP re-check: a refusal whose id does NOT match the
+        // request sent is not proof the helper consumed this
+        // request — it may be a stale reply to an earlier one.
+        // The channel must be poisoned, exactly as before.
+        let (sup, helper) = sys::socketpair_seqpacket().unwrap();
+        let t = std::thread::spawn(move || {
+            let mut buf = vec![0u8; 64 * 1024];
+            let r = sys::recv_with_fds(helper.as_raw_fd(), &mut buf).unwrap();
+            let id = parse_helper_line(&buf[..r.len]).expect("id prefix").0;
+            let raw = format!("err {} some other request", id + 99);
+            sys::send_with_fds(helper.as_raw_fd(), raw.as_bytes(), &[]).unwrap();
+        });
+        let c = ExecClient::new(sup);
+        let e = c
+            .spawn(&a_spec(), stdio3(), Duration::from_secs(5))
+            .err()
+            .unwrap();
+        assert!(
+            matches!(e, SpawnError::Internal(m) if m.contains("some other request")),
+            "{e:?}"
+        );
+        let e2 = c
+            .spawn(&a_spec(), stdio3(), Duration::from_secs(5))
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&e2, SpawnError::Internal(m) if m.contains("unreachable")),
+            "{e2:?}"
+        );
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn a_bare_refusal_still_poisons_the_exec_channel() {
+        // Gate SP re-check: the helper never sends id-less refusals
+        // from this client (the request always carries "<id> "), so
+        // an id-less "err bad request line" proves nothing about
+        // which request it answers — poison it. Same for the old
+        // bare "err fork: ..." shape.
+        for raw in ["err bad request line", "err fork: Resource temporarily unavailable"] {
+            let (sup, helper) = sys::socketpair_seqpacket().unwrap();
+            let t = std::thread::spawn(move || {
+                let mut buf = vec![0u8; 64 * 1024];
+                let _r = sys::recv_with_fds(helper.as_raw_fd(), &mut buf).unwrap();
+                sys::send_with_fds(helper.as_raw_fd(), raw.as_bytes(), &[]).unwrap();
+            });
+            let c = ExecClient::new(sup);
+            let e = c
+                .spawn(&a_spec(), stdio3(), Duration::from_secs(5))
+                .err()
+                .unwrap();
+            assert!(matches!(e, SpawnError::Internal(_)), "{e:?}");
+            let e2 = c
+                .spawn(&a_spec(), stdio3(), Duration::from_secs(5))
+                .err()
+                .unwrap();
+            assert!(
+                matches!(&e2, SpawnError::Internal(m) if m.contains("unreachable")),
+                "{raw:?}: {e2:?}"
+            );
+            t.join().unwrap();
+        }
     }
 
     #[test]

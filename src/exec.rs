@@ -2161,7 +2161,7 @@ mod tests {
             .err()
             .unwrap();
         assert!(
-            matches!(e, SpawnError::Internal(m) if m.contains("bad request")),
+            matches!(&e, SpawnError::Internal(m) if m.contains("bad request")),
             "{e:?}"
         );
         // The second, successful spawn reuses the same channel.

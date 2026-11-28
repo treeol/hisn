@@ -2192,7 +2192,7 @@ mod tests {
             .err()
             .unwrap();
         assert!(
-            matches!(e, SpawnError::Internal(m) if m.contains("some other request")),
+            matches!(&e, SpawnError::Internal(m) if m.contains("some other request")),
             "{e:?}"
         );
         let e2 = c

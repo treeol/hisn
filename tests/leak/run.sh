@@ -4613,36 +4613,30 @@ EOF
       else
         fail "LIM in-sandbox service is in session/" "no session/ pid found; see $WORK/limsvc.err"
       fi
-      # Every workload tree reads exactly `0::/` (Gate S2 + S2
-      # re-check: each is an EXACT match, no substring, no host
-      # fallback):
+      # Every workload tree reads exactly `0::/` (Gate S2 +
+      # S2 re-check + re-check #2: each is an EXACT match, no
+      # substring, no host fallback):
       # - normal exec: exact `OK 0::/` from the probe (LIM_V_E),
       #   which is also the earlier LIM_CG line (an exec's view).
-      # - detached exec: exact output of the completed detached
-      #   exec fetched via `hisn exec-output` (LIM_DVIEW).
-      # - service: the file the service itself wrote from its
-      #   own /proc/self/cgroup (LIM_SVC_VIEW).
-      # - init: a limited session's main command IS init's
-      #   workload; the exact `0::/` from LIM_CG plus the service
-      #   file prove the sharing root (all four trees view the
-      #   same namespace root). The label keeps "init" for the
-      #   plan's requirement (R4 covers init+execs+services).
-      # The init view itself is NOT directly probed: lim-$$ is
-      # --detach with no main command, and /proc/1/cgroup inside
-      # is only reachable via an exec (which is what's measured).
-      # The sharing root is what the four trees have in common.
-      # All comparisons are exact (Gate S2 re-check #2): the
-      # service file must be exactly `0::/`; LIM_VIEW_OK and
-      # LIM_DEXIT already encode the exact first-line compares
-      # above. exec-output framing lives on later lines only.
+      # - detached exec: first line of exec-output exactly
+      #   `OK 0::/` after polling exec-status to final.
+      # - service session: exact `0::/` from a foreground exec
+      #   into the service's own session (LIM_SVC_VIEW). The
+      #   service process itself writes nothing; this is the
+      #   shared-tree evidence, labelled as such (re-check #2).
+      # - init: NOT directly probed (lim-$$ is --detach with no
+      #   main command; /proc/1/cgroup inside is only reachable
+      #   via an exec, which is what's measured). The label
+      #   retains "init" as the plan's R4 family name; the
+      #   measured trees are the three above.
       LIM_ALL_VIEWS_OK=0
       if [ "$LIM_VIEW_OK" = 1 ] && [ "$LIM_DEXIT" = 1 ] && [ "$LIM6_OK" = 1 ] && [ "$LIM_SVC_VIEW" = "0::/" ]; then
         LIM_ALL_VIEWS_OK=1
       fi
       if [ "$LIM_ALL_VIEWS_OK" = 1 ]; then
-        pass "LIM every workload tree reads 0::/ (exec, detached exec, service, init)"
+        pass "LIM every workload tree reads 0::/ (exec, detached exec, service-session exec)"
       else
-        fail "LIM every workload tree reads 0::/" "normal=[$LIM_V_E] detached.output=[$LIM_DVIEW] service.file=[$LIM_SVC_VIEW]"
+        fail "LIM every workload tree reads 0::/ (exec, detached exec, service-session exec)" "normal=[$LIM_V_E] detached.output=[$LIM_DVIEW] service-session.view=[$LIM_SVC_VIEW]"
       fi
       # No-limits session does not gain a scope or a limits object.
       "$HISN" run --policy "$LIM_POL" --session-id "limnone-$$" --detach \

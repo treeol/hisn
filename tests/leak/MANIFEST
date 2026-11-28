@@ -228,4 +228,4 @@ LIM: in-sandbox service is in session/
 LIM: no-limits session reports null limits
 LIM: fail-closed without systemd-run: exit 125 E_LIMITS_UNAVAILABLE
 LIM: stop leaves no hisn scope
-LIM: every workload tree reads 0::/ (exec, detached exec, service, init)
+LIM: every workload tree reads 0::/ (exec, detached exec, service-session exec)

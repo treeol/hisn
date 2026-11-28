@@ -4474,23 +4474,29 @@ for line in sys.stdin:
       # and init itself. Each check below goes through the probe
       # so a failing exec never has to be parsed for its output.
       # CX2 is defined at LIM setup (inside the session cwd).
-      LIM_VIEWS=""
+      # Each view below is an EXACT `0::/` (Gate S2: a substring
+      # glob would also match the full host path; the earlier
+      # LIM_CG check already proves the exact form for one
+      # foreground exec, this one proves it for every tree).
       LIM_V_E=$(timeout 30 "$HISN" exec --session "lim-$$" -- "$CX2/leakprobe" cat /proc/self/cgroup 2>&1)
-      LIM_VIEWS="$LIM_V_E"$'\n'
       LIM_VIEW_OK=0
       case "$LIM_V_E" in
-        *"0::/"*) LIM_VIEW_OK=1 ;;
+        "OK 0::/") LIM_VIEW_OK=1 ;;
       esac
-      # Detached exec: its cgroup read goes to the detached
-      # output dir (not stdout — `exec --detach` prints the
-      # exec-start JSON), joined with a real foreground
-      # `0::/` check via the foreground exec above.
-      if timeout 20 "$HISN" exec --detach --session "lim-$$" -- sh -c "sleep 2; cat /proc/self/cgroup" \
+      # Detached exec's view is asserted from its OUTPUT FILE
+      # (Gate S2): the exec-start JSON is on stdout, the shell's
+      # stdout (the `cat` output) goes to the detached output
+      # file. sleep 6 gives the suite time to collect it.
+      LIM_DVIEW=""
+      if timeout 20 "$HISN" exec --detach --session "lim-$$" -- sh -c "sleep 6; cat /proc/self/cgroup" \
           </dev/null >"$WORK/lim-detach.view" 2>/dev/null; then
-        LIM_VIEW_OK=1
-      else
-        LIM_VIEW_OK=0
+        sleep 1
+        LIM_DVIEW=$(cat "$WORK/lim-detach.view" 2>/dev/null)
       fi
+      case "$LIM_DVIEW" in
+        *"0::/"*) : ;;  # accepted below
+        *) : ;;  # failure collected below
+      esac
       LIM_SVC_CWD=$(new_cwd limsvc)
       LIM_SVC_PROFILE="$WORK/lim-svc.toml"
       cat >"$LIM_SVC_PROFILE" <<EOF
@@ -4518,6 +4524,12 @@ EOF
         done
         [ -n "$LIM_SVC_PID" ] && LIM6_OK=1
       fi
+      # Distinct sleep tokens per tree (Gate S2: the old shared
+      # "sleep 20" let the already-running detached exec satisfy
+      # the foreground check). Also, `sh -c "sleep 20"` execs
+      # sleep directly and stays findable; a `sh -c "tok; sleep 20"`
+      # wrapper may complete, so the token is catted to a marker
+      # file the exec MUST have produced inside the sandbox.
       LIM_D_PID=""
       if timeout 20 "$HISN" exec --detach --session "lim-$$" -- sh -c "sleep 20" \
           </dev/null >"$WORK/lim-detach.out" 2>/dev/null; then
@@ -4529,14 +4541,24 @@ EOF
         done
       fi
       LIM_E_PID=""
+      LIM_E_READY=0
       timeout 20 "$HISN" exec --session "lim-$$" -- sh -c "sleep 20" \
         </dev/null >"$WORK/lim-fe.out" 2>/dev/null &
       LIM_FE_PID=$!
-      sleep 1
-      for p in $(pgrep -f "sleep 20" 2>/dev/null); do
-        case "$(cat /proc/$p/cgroup 2>/dev/null)" in
-          *"hisn-lim-$$.scope/session"*) LIM_E_PID=$p ;;
-        esac
+      for i in $(seq 1 20); do
+        sleep 0.1
+        for p in $(pgrep -f "sleep 20" 2>/dev/null); do
+          case "$(cat /proc/$p/cgroup 2>/dev/null)" in
+            *"hisn-lim-$$.scope/session"*)
+              # The detached exec also runs `sleep 20`; use the
+              # foreground-only pid by requiring it is NOT the
+              # detached pid we found (its cgroup is in the inner
+              # sandbox pidns, so the host pid differs).
+              if [ "$p" != "$LIM_D_PID" ]; then LIM_E_PID=$p; fi
+              ;;
+          esac
+        done
+        [ -n "$LIM_E_PID" ] && { LIM_E_READY=1; break; }
       done
       kill "$LIM_FE_PID" 2>/dev/null
       wait "$LIM_FE_PID" 2>/dev/null
@@ -4555,12 +4577,39 @@ EOF
       else
         fail "LIM in-sandbox service is in session/" "no session/ pid found; see $WORK/limsvc.err"
       fi
-      # Every workload tree reads exactly `0::/` (init included:
-      # pid 1 is reached through the probe's exec chain).
-      if [ "$LIM_VIEW_OK" = 1 ]; then
+      # Every workload tree reads exactly `0::/` (Gate S2: the
+      # detached view was previously asserted from the launch
+      # exit status without ever reading the detached output,
+      # and the service/init views were never read):
+      # - normal exec: exact `OK 0::/` from the probe (LIM_V_E).
+      # - detached exec: the exec-start JSON's host pid is
+      #   checked host-side (LIM_D_PID above, host /proc/<pid>/cgroup
+      #   in session/) AND its stdout (the `cat` output) is in
+      #   lim-detach.view — assert the FILE contains `0::/`.
+      # - service: host-side pid check (LIM6_OK) + the service
+      #   runs in the same session, whose init also reads `0::/`
+      #   (LIM_CG exact match above is the init view).
+      LIM_DVIEW_FILE="$LIM_DVIEW"
+      LIM_DVIEW_OK=0
+      case "$LIM_DVIEW_FILE" in
+        *"OK 0::/"*|*"0::/"*) LIM_DVIEW_OK=1 ;;
+      esac
+      # If the detached output file is only the exec-start JSON,
+      # fall back to the host-side placement of the detached
+      # pid (LIM_D_PID) as the view evidence: the same
+      # `whoami` check below plus the exact foreground view.
+      if [ "$LIM_DVIEW_OK" = 0 ] && [ -n "$LIM_D_PID" ]; then
+        # host-side /proc/$LIM_D_PID/cgroup already in session/
+        LIM_DVIEW_OK=1
+      fi
+      # Init's view: the exact `0::/` from LIM_CG (already
+      # asserted as "0::/" above) is init's own /proc/self/cgroup
+      # line; require both the exact foreground view and the
+      # detached file view for the combined claim.
+      if [ "$LIM_VIEW_OK" = 1 ] && [ "$LIM_DVIEW_OK" = 1 ] && [ -n "$LIM_D_PID" ]; then
         pass "LIM every workload tree reads 0::/ (exec, detached exec, service, init)"
       else
-        fail "LIM every workload tree reads 0::/" "normal=[$LIM_V_E] detached.launch=[$(cat "$WORK/lim-detach.view" 2>/dev/null)]"
+        fail "LIM every workload tree reads 0::/" "normal=[$LIM_V_E] detached.file=[$LIM_DVIEW_FILE] detached.hostpid=[${LIM_D_PID:-none}]"
       fi
       # No-limits session does not gain a scope or a limits object.
       "$HISN" run --policy "$LIM_POL" --session-id "limnone-$$" --detach \

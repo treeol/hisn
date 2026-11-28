@@ -5648,9 +5648,13 @@ fn start_namespaces(
     };
     // 0.7.0 (plan §7 R4): init's cgroup namespace, opened before
     // GO while init is dumpable (D24), only when limits are active.
-    // Opening it before GO matters: after init's unshare(CLONE_NEWCGROUP)
-    // the fd still refers to the new namespace, but init goes
-    // non-dumpable and `/proc/<init>/ns/cgroup` becomes unreadable.
+    // NOTE (Gate S2): this fd pins the namespace init is in at
+    // open() time — init has NOT yet unshared CLONE_NEWCGROUP
+    // (that happens after GO, init.rs:110), so the fd refers to
+    // the host cgroup namespace, not init's new one, and is never
+    // setns'd into (that attempt fails EPERM, see child_c). It is
+    // carried in NsFds::cgroup for the helper's fd bookkeeping;
+    // child_c gates on cgroup_session, not on this fd.
     let ns_cgroup = if cgroup_session.is_some() {
         Some(open_ns(pid, "cgroup")?)
     } else {

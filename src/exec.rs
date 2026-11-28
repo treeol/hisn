@@ -743,15 +743,19 @@ pub struct NsFds {
     /// path resolution happens inside the sandbox (review finding A).
     pub root: OwnedFd,
     /// `Some` iff limits are active (i.e. iff `ExecContext`
-    /// `cgroup_session` is `Some`): `child_c` then creates a new
-    /// cgroup namespace (`unshare(CLONE_NEWCGROUP)`) rooted at its
-    /// current cgroup — `session/` — so every exec's
+    /// `cgroup_session` is `Some`): `child_c` creates a new cgroup
+    /// namespace (`unshare(CLONE_NEWCGROUP)`) rooted at its current
+    /// cgroup — `session/` — gated on `cgroup_session.is_some()`
+    /// (the placement switch), so every exec's
     /// `/proc/self/cgroup` reads exactly `0::/` like init's
-    /// (plan §7 R4 correction). This field is a marker only: it
-    /// exists so the supervisor's NsFds shape (and the helper's
-    /// fd keep-list) stays parallel to `cgroup_session`, and so
-    /// `None` keeps the no-limits path byte-identical to 0.6.7.
-    /// `None` ⇒ `child_c` does not touch the cgroup namespace.
+    /// (plan §7 R4 correction). This fd is opened but never
+    /// `setns`'d into (the setns attempt fails EPERM — see
+    /// `child_c`, verified on .213); it exists only so the value
+    /// is present for future maintainers who would try again, and
+    /// `child_c` deliberately does NOT gate on it, so a mismatch
+    /// between the two fields cannot change behaviour (Gate S2
+    /// fix). `None` ⇒ `child_c` does not touch the cgroup
+    /// namespace.
     pub cgroup: Option<OwnedFd>,
 }
 
@@ -1053,15 +1057,21 @@ fn child_c(ctx: &ExecContext, spec: &ExecSpec, fds: Vec<OwnedFd>, self_move: boo
     // setns(CLONE_NEWCGROUP) into it fails EPERM even after the
     // userns join — verified empirically on .213 (leak step2 log:
     // every limited exec died "setns(cgroup): Operation not
-    // permitted"). unshare(CLONE_NEWCGROUP) needs only
+    // permitted"). Root cause (deduced from the kernel's
+    // cgroupns_install): the fd was opened before init's own
+    // unshare(CLONE_NEWCGROUP) (init.rs:110), so it pins the
+    // host cgroup namespace, owned by the initial user namespace,
+    // whose CAP_SYS_ADMIN this process never holds. A namespace
+    // fd pins the namespace at open() time; it does not follow a
+    // later unshare. unshare(CLONE_NEWCGROUP) needs only
     // CAP_SYS_ADMIN in the sandbox userns (held after the user
-    // join, exactly as init's own unshare at src/init.rs:110
-    // does) and roots the new namespace at the caller's current
-    // cgroup, which is `session/` here. Order matters: this must
-    // run after the userns join (caps) and after placement into
-    // `session/` (the root), which is why it sits at the end of
-    // the namespace sequence.
-    if ctx.ns.cgroup.is_some() {
+    // join, exactly as init's own unshare does) and roots the new
+    // namespace at the caller's current cgroup, which is
+    // `session/` here. Order matters: this must run after the
+    // userns join (caps) and after placement into `session/` (the
+    // root), which is why it sits at the end of the namespace
+    // sequence.
+    if ctx.cgroup_session.is_some() {
         step(
             "unshare(cgroup)",
             sys::unshare(libc::CLONE_NEWCGROUP),

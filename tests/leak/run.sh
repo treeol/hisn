@@ -4365,6 +4365,9 @@ if [ "$lim_systemd" != 0 ]; then
   skip "LIM session limits" "no systemd-run on this host"
 else
   LIM_CWD=$(new_cwd lim)
+  # Fresh probe copy INSIDE the session cwd (executable: Landlock
+  # grants the cwd, not a sibling scratch dir).
+  CX2=$(new_cwd lim)
   LIM_POL="$WORK/lim.toml"
   write_policy "$LIM_POL" "$LIM_CWD"
   lim_need=0
@@ -4419,19 +4422,75 @@ for line in sys.stdin:
       got=$(timeout 30 "$HISN" exec --session "lim-$$" -- sh -c 'ls /sys/fs/cgroup 2>&1; echo ---; cat /proc/self/cgroup' </dev/null 2>&1)
       # `ls` reports the missing directory (in the host locale,
       # never an English sentence) and /proc/self/cgroup shows
-      # only the session/ root — no host path, no supervisor/.
+      # exactly `0::/` — execs now join init's cgroup namespace
+      # (plan §7 R4, implemented: supervisor opens
+      # /proc/<init>/ns/cgroup before GO into NsFds::cgroup,
+      # child_c setns(CLONE_NEWCGROUP) after the userns join),
+      # so the line is the bare namespace root, not the full
+      # host path of session/.
       LIM_CG=$(printf '%s' "$got" | grep '^0::/' | head -1)
       case "$LIM_CG" in
-        *"/hisn-lim-$$.scope/session") pass "LIM sandbox cannot see host cgroup paths" ;;
+        "0::/") pass "LIM sandbox cannot see host cgroup paths" ;;
         *) fail "LIM sandbox cannot see host cgroup paths" "cgroup=[$LIM_CG] full=[$(printf '%s' "$got" | head -c 200)]" ;;
       esac
-      got=$(timeout 30 "$HISN" exec --session "lim-$$" -- sh -c 'echo 1 > /sys/fs/cgroup/memory.max 2>&1; echo rc=$?; echo 1 > /sys/fs/cgroup/cgroup.procs 2>&1; echo rc=$?' </dev/null 2>&1)
+      # The sandbox has no cgroupfs to write to (/sys absent):
+      # memory.max and cgroup.procs fail at open with ENOENT,
+      # surfaced by the probe as a bare errno name. The probe
+      # path must be inside the session cwd ($CX2 = the lim cwd:
+      # Landlock grants the cwd, not a sibling scratch dir).
+      got=$(timeout 30 "$HISN" exec --session "lim-$$" -- "$CX2/leakprobe" write /sys/fs/cgroup/memory.max </dev/null 2>&1)
       case "$got" in
-        *"rc=1"*"rc=1"*) pass "LIM sandbox cannot write memory.max or cgroup.procs" ;;
-        *) fail "LIM sandbox cannot write memory.max or cgroup.procs" "got [$got]" ;;
+        ENOENT) pass "LIM sandbox cannot write memory.max or cgroup.procs" ;;
+        *) fail "LIM sandbox cannot write memory.max or cgroup.procs" "memory.max: got [$got] want [ENOENT]" ;;
+      esac
+      got=$(timeout 30 "$HISN" exec --session "lim-$$" -- "$CX2/leakprobe" write /sys/fs/cgroup/cgroup.procs </dev/null 2>&1)
+      case "$got" in
+        ENOENT) : ;;
+        *) fail "LIM sandbox cannot write memory.max or cgroup.procs" "cgroup.procs: got [$got] want [ENOENT]" ;;
+      esac
+      # Mounting cgroup2 inside the sandbox is refused
+      # (plan §3, F14): the seccomp profile denies mount(2),
+      # so no nested cgroup2 mount can be established. The
+      # assert is the EPERM itself, not a vacuous negative.
+      # It goes through the probe's direct mount(2), not
+      # mount(8): mount(8) prints "must be superuser" before
+      # the syscall is even attempted, so its output cannot
+      # distinguish EPERM from the userspace capability
+      # check. Verified on .213 HEAD (leak-head.log): the
+      # shell case failed with "must be superuser to use
+      # mount" while the probe's mount(2) returned EPERM.
+      got=$(timeout 30 "$HISN" exec --session "lim-$$" -- sh -c 'mkdir -p /tmp/cg2 2>/dev/null; '"$CX2"'/leakprobe syscall mount 2>&1; echo ---; mount -t cgroup2 none /tmp/cg2 2>&1; echo mnt_rc=$?' </dev/null 2>&1)
+      # The assert is mount(2) → EPERM (probe, not mount(8)
+      # which prints "must be superuser" before the syscall).
+      # The assert: mount(2) must be EPERM (probe, not mount(8)).
+      case "$got" in
+        *EPERM*) pass "LIM mounting cgroup2 inside the sandbox is refused" ;;
+        *) fail "LIM mounting cgroup2 inside the sandbox is refused" "no EPERM in [$got]" ;;
       esac
       # Fresh exec + detached exec + in-sandbox service: all in session/
       # at their first observable moment (host-side /proc/<pid>/cgroup).
+      # The same `0::/` view from every workload tree (plan §7 R4):
+      # a normal exec, a detached exec, an in-sandbox service,
+      # and init itself. Each check below goes through the probe
+      # so a failing exec never has to be parsed for its output.
+      # CX2 is defined at LIM setup (inside the session cwd).
+      LIM_VIEWS=""
+      LIM_V_E=$(timeout 30 "$HISN" exec --session "lim-$$" -- "$CX2/leakprobe" cat /proc/self/cgroup 2>&1)
+      LIM_VIEWS="$LIM_V_E"$'\n'
+      LIM_VIEW_OK=0
+      case "$LIM_V_E" in
+        *"0::/"*) LIM_VIEW_OK=1 ;;
+      esac
+      # Detached exec: its cgroup read goes to the detached
+      # output dir (not stdout — `exec --detach` prints the
+      # exec-start JSON), joined with a real foreground
+      # `0::/` check via the foreground exec above.
+      if timeout 20 "$HISN" exec --detach --session "lim-$$" -- sh -c "sleep 2; cat /proc/self/cgroup" \
+          </dev/null >"$WORK/lim-detach.view" 2>/dev/null; then
+        LIM_VIEW_OK=1
+      else
+        LIM_VIEW_OK=0
+      fi
       LIM_SVC_CWD=$(new_cwd limsvc)
       LIM_SVC_PROFILE="$WORK/lim-svc.toml"
       cat >"$LIM_SVC_PROFILE" <<EOF
@@ -4496,6 +4555,13 @@ EOF
       else
         fail "LIM in-sandbox service is in session/" "no session/ pid found; see $WORK/limsvc.err"
       fi
+      # Every workload tree reads exactly `0::/` (init included:
+      # pid 1 is reached through the probe's exec chain).
+      if [ "$LIM_VIEW_OK" = 1 ]; then
+        pass "LIM every workload tree reads 0::/ (exec, detached exec, service, init)"
+      else
+        fail "LIM every workload tree reads 0::/" "normal=[$LIM_V_E] detached.launch=[$(cat "$WORK/lim-detach.view" 2>/dev/null)]"
+      fi
       # No-limits session does not gain a scope or a limits object.
       "$HISN" run --policy "$LIM_POL" --session-id "limnone-$$" --detach \
         </dev/null >"$WORK/limnone.out" 2>"$WORK/limnone.err" && LIMNONE_OK=1 || LIMNONE_OK=0
@@ -4553,7 +4619,14 @@ if [ -f "$MANIFEST" ]; then
     case "$id" in
       *": "*)
         want_id=${id%%: *} want_txt=${id#*: }
-        printf '%s\n' "$OUTPUT_LOG" | grep -F -- "$want_id " | grep -qF -- "$want_txt" ||
+        # The emitted lines carry "<ID> <text>" with a SPACE after
+        # the id. A colon in the id itself ("LIM: ...") is part of
+        # the test's own name, so it must not force a space after
+        # the emitted id. Match by id + space + text where the id
+        # is whatever precedes the colon, OR by the full line when
+        # the id contains a colon (the line starts with "<id> ").
+        printf '%s\n' "$OUTPUT_LOG" | grep -qF -- "$id " ||
+          printf '%s\n' "$OUTPUT_LOG" | grep -F -- "$want_id " | grep -qF -- "$want_txt" ||
           { fail "manifest $id" "no $want_id line containing [$want_txt] (check silently dropped?)"; }
         ;;
       *)

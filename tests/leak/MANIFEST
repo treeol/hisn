@@ -221,9 +221,11 @@ LIM: ls --json reports limits and usage
 LIM: journal carries one limits/applied
 LIM: sandbox cannot see host cgroup paths
 LIM: sandbox cannot write memory.max or cgroup.procs
+LIM: mounting cgroup2 inside the sandbox is refused
 LIM: fresh exec is in session/ at first observable moment
 LIM: detached exec is in session/
 LIM: in-sandbox service is in session/
 LIM: no-limits session reports null limits
 LIM: fail-closed without systemd-run: exit 125 E_LIMITS_UNAVAILABLE
 LIM: stop leaves no hisn scope
+LIM: every workload tree reads 0::/ (exec, detached exec, service, init)

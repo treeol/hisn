@@ -5646,6 +5646,16 @@ fn start_namespaces(
     } else {
         None
     };
+    // 0.7.0 (plan §7 R4): init's cgroup namespace, opened before
+    // GO while init is dumpable (D24), only when limits are active.
+    // Opening it before GO matters: after init's unshare(CLONE_NEWCGROUP)
+    // the fd still refers to the new namespace, but init goes
+    // non-dumpable and `/proc/<init>/ns/cgroup` becomes unreadable.
+    let ns_cgroup = if cgroup_session.is_some() {
+        Some(open_ns(pid, "cgroup")?)
+    } else {
+        None
+    };
     let sandbox_pidns = sys::ns_inode(pid, "pid").context("sandbox pid namespace")?;
     // 0.7.0 (plan §3): host-side init move. Init is blocked in
     // recv_with_fd waiting for MSG_GO, so it cannot execute past
@@ -5788,6 +5798,7 @@ fn start_namespaces(
         pid: ns_pid,
         net: ns_net,
         root,
+        cgroup: ns_cgroup,
     };
     Ok(Namespaces {
         pid,

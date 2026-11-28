@@ -502,32 +502,40 @@ impl ExecClient {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut line = format!("{id} ").into_bytes();
         line.extend_from_slice(body);
-        sys::send_with_fds(ch.as_raw_fd(), &line, fds).map_err(|e| {
+        let fd = ch.as_raw_fd();
+        let send_err = sys::send_with_fds(fd, &line, fds).err();
+        if let Some(e) = send_err {
             // A send error after the request was (partially) sent
             // leaves reply state ambiguous: poison, like a timeout.
             *guard = None;
-            internal(format!("exec helper unreachable: {e}"))
-        })?;
+            return Err(internal(format!("exec helper unreachable: {e}")));
+        }
         let mut p = [libc::pollfd {
-            fd: ch.as_raw_fd(),
+            fd,
             events: libc::POLLIN,
             revents: 0,
         }];
-        let ready = sys::poll(&mut p, 5_000).map_err(|e| {
-            // The request was already sent: a reply may still arrive
-            // and be misread as the next request's answer.
-            *guard = None;
-            internal(e.to_string())
-        })?;
+        let ready = match sys::poll(&mut p, 5_000) {
+            Ok(r) => r,
+            Err(e) => {
+                // The request was already sent: a reply may still
+                // arrive and be misread as the next answer.
+                *guard = None;
+                return Err(internal(e.to_string()));
+            }
+        };
         if ready == 0 {
             *guard = None; // the reply may still arrive later: poisoned
             return Err(internal("exec helper did not answer".into()));
         }
         let mut buf = [0u8; 512];
-        let r = sys::recv_with_fds(ch.as_raw_fd(), &mut buf).map_err(|e| {
-            *guard = None;
-            internal(format!("exec helper: {e}"))
-        })?;
+        let r = match sys::recv_with_fds(fd, &mut buf) {
+            Ok(r) => r,
+            Err(e) => {
+                *guard = None;
+                return Err(internal(format!("exec helper: {e}")));
+            }
+        };
         if r.len == 0 {
             *guard = None;
             return Err(internal("exec helper exited".into()));

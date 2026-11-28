@@ -104,6 +104,10 @@ pub struct SupervisorInnerArgs {
     /// Handshake fd number (non-CLOEXEC, survives the execs).
     #[arg(long, value_name = "FD")]
     pub ready_fd: i32,
+    /// The caller's real stderr fd (dup'ed by the launcher), for
+    /// restoring onto fd 2 after startup (Gate B2 round 2).
+    #[arg(long, value_name = "FD")]
+    pub orig_stderr_fd: i32,
     /// Global verbosity, forwarded by the launcher.
     #[arg(long, default_value_t = 0)]
     pub verbose: u8,

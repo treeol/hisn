@@ -593,14 +593,28 @@ impl Journal {
     /// 0.7.0 (plan §4): the setter for the truthful `spawn_path`
     /// (Gate B2): when the first exec reveals the helper actually
     /// fell back to self-move while the record said clone3, a
-    /// correction record is appended.
+    /// correction record is appended. Gate B2 (second round): it
+    /// carries a `supersedes` marker so consumers know which
+    /// record is authoritative.
     pub fn limits_applied_corrected(
         &self,
         spawn_path: &str,
         unit: &str,
         limits: &crate::limits::Limits,
     ) {
-        self.limits_applied(limits, unit, spawn_path);
+        let _ = self.append(
+            "limits/applied",
+            None,
+            json!({
+                "memory_bytes": limits.memory_bytes,
+                "swap_bytes": limits.swap_bytes,
+                "cpu_quota": limits.cpu_quota,
+                "pids": limits.pids,
+                "scope_unit": unit,
+                "spawn_path": spawn_path,
+                "supersedes": "session-start",
+            }),
+        );
     }
 
     /// 0.7.0 (plan §4): one `limits/unavailable` record on the

@@ -389,18 +389,29 @@ pub struct Shared {
 
 impl Shared {
     /// 0.7.0 Gate B2: true the first time a spawned exec's
-    /// placement path is inspected, false afterwards. `Shared`
-    /// construction sets it only for limits sessions.
+    /// placement path is inspected, false afterwards.
+    /// Gate B2 (second round): previously this re-read
+    /// limits.json from disk on EVERY exec (and a non-limits
+    /// session consumed the one-shot flag only... actually it
+    /// never consumed it for non-limits, but a limits session
+    /// paid a disk read + JSON parse per exec). Now the atomic
+    /// is checked first and limits.json is read at most once
+    /// (only the caller that wins the atomic does).
     fn spawn_path_first_done(&self) -> bool {
-        if self.limits_applied_enabled() {
-            !self
-                .spawn_path_seen
-                .swap(true, std::sync::atomic::Ordering::SeqCst)
-        } else {
-            false
+        if self
+            .spawn_path_seen
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return false;
         }
-    }
-    fn limits_applied_enabled(&self) -> bool {
+        if self
+            .spawn_path_seen
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return false;
+        }
+        // First spawn of this supervisor: is this a limits
+        // session? Only then may a correction be appended.
         crate::limits::read_limits_file(&self.session_dir).is_some()
     }
 }
@@ -3477,11 +3488,14 @@ fn run_limits_scoped(
         use std::os::unix::fs::OpenOptionsExt;
         // The lock file's contents are irrelevant (flock only);
         // truncate so a stale large file cannot linger.
+        // Gate B2 (second round): O_NOFOLLOW so a pre-planted
+        // symlink in the runtime root cannot redirect the lock.
         std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&lock_path)
             .with_context(|| format!("opening limits lock {}", lock_path.display()))?
     };
@@ -3566,49 +3580,6 @@ fn run_limits_scoped(
         // SAFETY: fresh descriptors we own.
         unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
     };
-    // 0.7.0 Gate B2: detach semantics are applied AT THE LAUNCHER
-    // (not just in the inner supervisor): `run --detach` with limits
-    // must not keep the caller's terminal/pipes (the plan's
-    // fork+setsid child is the one exec'd under systemd-run).
-    // Keep the handshake write end and the caller's --ready-fd.
-    //
-    // Gate B2 fix: the lock fd MUST stay open too — it is the
-    // launcher's hold on the per-id lock until "ready". Closing it
-    // here (close_all_except) would release the flock before the
-    // handshake and open the concurrent-starter race the lock
-    // exists to close.
-    if args.detach {
-        // SAFETY: setsid in the launcher (single-threaded here).
-        unsafe { libc::setsid() };
-        let mut keep: Vec<i32> = vec![hs_write.as_raw_fd(), lock.as_raw_fd()];
-        if let Some(rfd) = args.ready_fd {
-            keep.push(rfd);
-        }
-        sys::close_all_except(&keep);
-        // SAFETY: same fds-0-2 reopen as run_detached's child.
-        unsafe {
-            let _ = libc::close(0);
-            let _ = libc::close(1);
-            let _ = libc::close(2);
-            let r = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
-            if r > 0 {
-                libc::dup2(r, 0);
-                libc::close(r);
-            }
-            let w = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY);
-            if w >= 0 {
-                if w != 1 {
-                    libc::dup2(w, 1);
-                    libc::close(w);
-                }
-                let w2 = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY);
-                if w2 >= 0 && w2 != 2 {
-                    libc::dup2(w2, 2);
-                    libc::close(w2);
-                }
-            }
-        }
-    }
     // Secret-safe hand-off: declared --env values never appear in
     // any argv. Move them into a 0600 env file in the runtime
     // root (same trust domain as the session dir) and pass the
@@ -3648,11 +3619,15 @@ fn run_limits_scoped(
         {
             use std::io::Write;
             use std::os::unix::fs::OpenOptionsExt;
+            // Gate B2 (second round): O_NOFOLLOW | O_EXCL —
+            // a pre-planted symlink at this predictable path
+            // would otherwise be followed, truncating and
+            // writing secrets into a target file.
             let mut f = std::fs::OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
                 .open(&p)
                 .with_context(|| format!("writing limits env file {}", p.display()))?;
             for line in &args.env {
@@ -3676,15 +3651,31 @@ fn run_limits_scoped(
         // SAFETY: pipe2 writes two descriptors; no CLOEXEC flag so
         // the write end survives exec systemd-run.
         if unsafe { libc::pipe2(fds.as_mut_ptr(), 0) } != 0 {
+            if let Some(p) = &env_tmp {
+                let _ = std::fs::remove_file(p);
+            }
             return Err(io::Error::last_os_error()).context("stderr spool pipe");
         }
         // SAFETY: fresh descriptors we own.
         unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
     };
+    // Gate B2 (second round): keep the caller's real stderr open
+    // under a high fd so the inner supervisor can restore it onto
+    // fd 2 after startup (foreground sessions must see stderr).
+    // Dup before the spool replaces fd 2 in the child.
+    let orig_stderr = unsafe { libc::dup(2) };
+    if orig_stderr < 0 {
+        if let Some(p) = &env_tmp {
+            let _ = std::fs::remove_file(p);
+        }
+        return Err(io::Error::last_os_error()).context("duplicating stderr for inner restore");
+    }
     // SAFETY: fork before any threads exist (the supervisor starts
     // them later); the child only execs systemd-run.
     let child = unsafe { libc::fork() };
     if child < 0 {
+        // SAFETY: closing our own dup.
+        unsafe { libc::close(orig_stderr) };
         if let Some(p) = &env_tmp {
             let _ = std::fs::remove_file(p);
         }
@@ -3696,12 +3687,82 @@ fn run_limits_scoped(
         // is inherited (no CLOEXEC) so the supervisor holds it;
         // the parent drops its copy after the handshake.
         //
-        // 0.7.0 Gate B2: systemd-run's stderr is captured into a
-        // spool pipe (plan §3) so the parent can include the
-        // failure detail in E_LIMITS_UNAVAILABLE. stdout stays
-        // inherited (an ordinary command's output, if it fails
-        // before ready, cannot be distinguished from ours anyway).
-        drop(hs_read);
+        // Gate B2 (second round): detach semantics live HERE, in
+        // the forked child, not in the launcher parent (the plan's
+        // fork+setsid child is the one exec'd under systemd-run).
+        // The parent keeps its stdio and prints the ready line.
+        if args.detach {
+            // SAFETY: setsid in the forked child (fails EPERM when
+            // the forked child is already a process-group leader;
+            // that cannot happen here — a freshly forked child
+            // inherits the parent's group and is never its leader
+            // unless the parent was. Tolerate EPERM either way.)
+            unsafe { libc::setsid() };
+            // Gate B2 (F2) root cause: `close_all_except` must
+            // never close a descriptor that is still owned by a
+            // live `OwnedFd` — Rust aborts ("IO Safety violation:
+            // owned file descriptor already closed") when its
+            // destructor finds a closed fd. Extract the read-end
+            // numbers, forget the wrappers (destructors would
+            // double-close), then close the read ends BY HAND
+            // after close_all_except.
+            let hs_rd = hs_read.as_raw_fd();
+            let er_rd = err_read.as_raw_fd();
+            std::mem::forget(hs_read);
+            std::mem::forget(err_read);
+            let mut keep: Vec<i32> = vec![
+                hs_write.as_raw_fd(),
+                lock.as_raw_fd(),
+                err_write.as_raw_fd(),
+                orig_stderr,
+            ];
+            if let Some(rfd) = args.ready_fd {
+                keep.push(rfd);
+            }
+            sys::close_all_except(&keep);
+            // SAFETY: close the two read ends by hand (they are
+            // raw numbers now; the OwnedFds are already forgotten).
+            unsafe {
+                libc::close(hs_rd);
+                libc::close(er_rd);
+            }
+            // SAFETY: fds 0-2 reopened from /dev/null (same as
+            // run_detached's fork child); orig_stderr survives
+            // as the extra fd for run_inner's restore, but fd 2
+            // itself goes to the spool below.
+            unsafe {
+                let _ = libc::close(0);
+                let _ = libc::close(1);
+                let _ = libc::close(2);
+                let r = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
+                if r > 0 {
+                    libc::dup2(r, 0);
+                    libc::close(r);
+                }
+                let w = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY);
+                if w >= 0 {
+                    if w != 1 {
+                        libc::dup2(w, 1);
+                        libc::close(w);
+                    }
+                    let w2 = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY);
+                    if w2 >= 0 && w2 != 2 {
+                        libc::dup2(w2, 2);
+                        libc::close(w2);
+                    }
+                }
+            }
+        } else {
+            // Foreground: drop the read ends normally (the
+            // supervisor inherits them and must not hold our
+            // launcher's pipes).
+            drop(hs_read);
+            drop(err_read);
+        }
+        // systemd-run's stderr is captured into a spool *pipe*
+        // only while startup is in flight (the handshake read
+        // end was closed by the detach branch or the foreground
+        // else-branch above).
         // SAFETY: dup2 the spool write end onto fd 2.
         unsafe {
             if err_write.as_raw_fd() != 2 {
@@ -3727,6 +3788,8 @@ fn run_limits_scoped(
             id.clone().into_bytes(),
             b"--ready-fd".to_vec(),
             hs_write.as_raw_fd().to_string().into_bytes(),
+            b"--orig-stderr-fd".to_vec(),
+            orig_stderr.to_string().into_bytes(),
             b"--verbose".to_vec(),
             verbose.to_string().into_bytes(),
         ]
@@ -3811,7 +3874,16 @@ fn run_limits_scoped(
     let _detail = drain_first_line(&err_read);
     drop(err_read);
     if first.starts_with("error") {
-        return Err(anyhow!("{first}"));
+        // Gate B2 (second round): keep the spooled detail even on
+        // handshake errors (the old code discarded it, losing the
+        // systemd-run diagnostic on the error path).
+        return Err(anyhow!(
+            "{first}{}",
+            match _detail {
+                Some(d) => format!(" ({d})"),
+                None => String::new(),
+            }
+        ));
     }
     Err(anyhow!(
         "{}: systemd-run exited before the session was ready{}",
@@ -3823,12 +3895,39 @@ fn run_limits_scoped(
     ))
 }
 
-/// Read one line from `fd` (bounded); `""` on EOF/error. The fd
-/// stays owned by the caller (we only read).
+/// Read one line from `fd` (bounded, 30 s deadline); `""` on
+/// EOF/error/timeout. The fd stays owned by the caller (we only
+/// read). Gate B2 (second round): the handshake reader used to
+/// block forever — a hung inner start hung the launcher, and
+/// SIGCHLD did not interrupt the read. poll() with a deadline
+/// bounds it.
 fn read_line_from(fd: &OwnedFd) -> String {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 512];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let ms = (deadline - now).as_millis().min(1000) as libc::c_int;
+        let mut p = [libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        // SAFETY: poll on our own fd.
+        let r = unsafe { libc::poll(p.as_mut_ptr(), 1, ms) };
+        if r < 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
+            continue;
+        }
+        if r == 0 {
+            continue; // timeout slice; re-check deadline
+        }
         // SAFETY: read on our own fd.
         let n = unsafe { libc::read(fd.as_raw_fd(), tmp.as_mut_ptr() as *mut _, tmp.len()) };
         if n <= 0 {
@@ -3870,9 +3969,13 @@ fn drain_first_line(fd: &OwnedFd) -> Option<String> {
         None
     } else {
         // Bound the detail (systemd-run diagnostics are short).
+        // Gate B2 (second round): truncate on a char boundary or
+        // a multibyte character at byte 197 panics
+        // String::truncate — on the very path that reports
+        // failures.
         let mut s = line;
         if s.len() > 200 {
-            s.truncate(197);
+            s.truncate(s.floor_char_boundary(197));
             s.push_str("...");
         }
         Some(s)
@@ -4161,10 +4264,36 @@ pub fn run_inner(a: crate::cli::SupervisorInnerArgs) -> Result<i32> {
     // the launcher lied or the profile changed mid-flight, and
     // running unlimited inside the scope is the silent-drop
     // failure every 0.7.0 reviewer flagged. Fail closed (125).
+    // The ready pipe must stay silent on early errors: instead
+    // of returning (which makes the handshake EOF — launcher
+    // reports "exited before ready", mislabeling non-limits
+    // failures as E_LIMITS_UNAVAILABLE), route through
+    // run_supervisor_with_ready. Since `prepared` here is
+    // already computed, pass it through.
     let (uid, _gid, _username) = getids(a.verbose);
-    let prepared = prepare(&args, uid)?;
+    // Gate B2 (second round): only runs that pass the cgroup
+    // and fd checks reach here; early failures are written to
+    // the handshake pipe by run_supervisor_with_ready's dup
+    // when we return them through it. But our early checks
+    // happen BEFORE that call; write the error to the pipe
+    // ourselves so the launcher fails closed with the real
+    // message, not "exited before ready".
+    let fail_early = |msg: String| -> Result<i32> {
+        // SAFETY: write to our inherited handshake fd.
+        if a.ready_fd >= 3 {
+            let line = format!("error {msg}\n");
+            unsafe {
+                libc::write(a.ready_fd, line.as_ptr() as *const _, line.len());
+            }
+        }
+        Err(anyhow!(msg))
+    };
+    let prepared = match prepare(&args, uid) {
+        Ok(p) => p,
+        Err(e) => return fail_early(format!("{e:#}")),
+    };
     if !prepared.limits.is_requested() {
-        return Err(anyhow!(
+        return fail_early(format!(
             "{}: limits disappeared between the launcher and the inner supervisor (profile changed?); refusing to run unlimited inside the scope",
             crate::limits::E_LIMITS_UNAVAILABLE
         ));
@@ -4173,21 +4302,50 @@ pub fn run_inner(a: crate::cli::SupervisorInnerArgs) -> Result<i32> {
     // hisn-<id>.scope cgroup the launcher created for this
     // session. A hand-invoked `__supervisor-inner` outside any
     // scope (or in some other scope) would run setup_scope
-    // against the wrong subtree. Verify the own cgroup path
-    // ends with `hisn-<session_id>.scope`.
+    // against the wrong subtree. Verify the own cgroup path's
+    // final component is `hisn-<session_id>.scope` (Gate B2 round
+    // 2: a plain suffix match would let `foo-hisn-<id>.scope`
+    // pass).
     let own_sub = crate::limits::own_cgroup_subpath().unwrap_or_default();
-    let expected_suffix = format!("hisn-{}.scope", a.session_id);
-    if !own_sub.ends_with(&expected_suffix) {
-        return Err(anyhow!(
+    let expected_last = format!("hisn-{}.scope", a.session_id);
+    let last_is_expected = own_sub
+        .rsplit('/')
+        .next()
+        .is_some_and(|last| last == expected_last);
+    if !last_is_expected {
+        return fail_early(format!(
             "{}: __supervisor-inner must run inside its own hisn-{}.scope cgroup (own cgroup: {own_sub:?})",
             crate::limits::E_LIMITS_UNAVAILABLE,
             a.session_id
+        ));
+    }
+    // Gate B2 (second round): validate the handshake fd before
+    // wrapping it in an OwnedFd (a negative or stdio fd handed in
+    // by hand would be UB / close stdio).
+    if a.ready_fd < 3 {
+        return fail_early(format!(
+            "{}: invalid --ready-fd {} (must be >= 3)",
+            crate::limits::E_LIMITS_UNAVAILABLE,
+            a.ready_fd
         ));
     }
     // SAFETY: the fd number came from the launcher through two
     // execs; it is the handshake pipe write end. We take ownership
     // so it closes when the supervisor exits.
     let ready_fd = unsafe { OwnedFd::from_raw_fd(a.ready_fd) };
+    // Gate B2 (second round): restore the caller's real stderr
+    // onto fd 2 (the launcher dup'ed it before replacing fd 2 with
+    // the stderr spool). Foreground sessions write RISK lines
+    // and command stderr there; detached sessions get
+    // report_ready's redirect to supervisor.log afterwards.
+    if a.orig_stderr_fd >= 3 {
+        // SAFETY: dup2 of our own inherited fds.
+        unsafe {
+            if libc::dup2(a.orig_stderr_fd, 2) >= 0 {
+                libc::close(a.orig_stderr_fd);
+            }
+        }
+    }
     run_supervisor_with_ready(args, allow, a.verbose, Some(prepared), Some(ready_fd))
 }
 
@@ -4746,25 +4904,6 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
         limits,
     } = start;
     let session_started = std::time::Instant::now();
-    // 0.7.0 Gate B2: for limits sessions the OOM baseline must be
-    // read from session/ (the clamped cgroup), not the scope root
-    // — the “before” and “after” reads must compare like with
-    // like. The baseline value is used for the session/stop
-    // `oom_kill_delta` in Block 3; Block 2 only fixes the
-    // counter source.
-    let oom_baseline = if limits.is_requested() {
-        // session/ exists by the time run_session runs (setup_scope
-        // created it); read its memory.events.
-        read_oom_kill(&match crate::limits::own_cgroup_subpath() {
-            Ok(sub) => std::path::PathBuf::from("/sys/fs/cgroup")
-                .join(&sub)
-                .join("session")
-                .join("memory.events"),
-            Err(_) => own_memory_events_path(),
-        })
-    } else {
-        read_oom_kill(&own_memory_events_path())
-    };
     // Phase: prepare.
     prepare_session_files(sdir, &policy, risk_entries)?;
     let (audit, tty, root_dir) = prepare_session_dirs(sdir, args)?;
@@ -4795,6 +4934,7 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
     // dirfds are opened here, before any unshare (B6). On
     // success: `limits/applied` + `limits.json`.
     let mut session_cgroup_fd: Option<OwnedFd> = None;
+    let mut limits_oom_baseline: Option<Option<u64>> = None;
     if limits.is_requested() {
         match crate::limits::setup_scope(&limits) {
             Ok(setup) => {
@@ -4816,6 +4956,8 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
                 // "clone3" here and amends it if the first exec
                 // falls back to self-move.
                 journal.limits_applied(&limits, &file.scope_unit, "clone3");
+                // Read the baseline BEFORE setup.session_fd moves.
+                limits_oom_baseline = Some(read_oom_kill_from_session(&setup));
                 session_cgroup_fd = Some(setup.session_fd);
             }
             Err(e) => {
@@ -4828,6 +4970,10 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
         }
     }
     let git_before = gitreport::snapshot(&policy.cwd);
+    let oom_baseline = match limits_oom_baseline {
+        Some(v) => v,
+        None => read_oom_kill(&own_memory_events_path()),
+    };
     let mut rules = static_rules(&plan, &policy, &roots);
     let prepared = prepare_session_env(
         &mut PrepareEnvArgs {
@@ -5108,7 +5254,24 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
         }
         None => {}
     }
-    if let Some(d) = oom_kill_delta(oom_baseline, read_oom_kill(&own_memory_events_path())) {
+    // Gate B2 (second round): for limits sessions the AFTER read
+    // must come from session/ too (like the baseline) — the old
+    // code read the supervisor's own cgroup and compared two
+    // different counters.
+    let oom_after = if limits.is_requested() {
+        match crate::limits::own_cgroup_subpath() {
+            Ok(sub) => read_oom_kill(
+                &std::path::PathBuf::from("/sys/fs/cgroup")
+                    .join(&sub)
+                    .join("session")
+                    .join("memory.events"),
+            ),
+            Err(_) => read_oom_kill(&own_memory_events_path()),
+        }
+    } else {
+        read_oom_kill(&own_memory_events_path())
+    };
+    if let Some(d) = oom_kill_delta(oom_baseline, oom_after) {
         stop_data["oom_kill_delta"] = json!(d);
     }
     if !detached_ended.is_empty() {
@@ -5469,11 +5632,22 @@ fn start_namespaces(
             bail!($($t)*)
         }};
     }
-    sys::send_with_fd(sup_end.as_raw_fd(), &[MSG_GO], None)?;
+    sys::send_with_fd(sup_end.as_raw_fd(), &[MSG_GO], None).map_err(|e| {
+        if moved && let Some(cg) = cgroup_session {
+            let _ = crate::limits::kill_session(cg);
+        }
+        anyhow::Error::from(e).context("sending GO to sandbox init")
+    })?;
     let mut buf = [0u8; 4096];
     // READY may carry up to MAX_READY_FDS fds in open mode (root + pty? +
     // listener + dns x2); the control cap (4) would truncate it.
-    let ready = sys::recv_with_fds_cap(sup_end.as_raw_fd(), &mut buf, sys::MAX_READY_FDS)?;
+    let ready =
+        sys::recv_with_fds_cap(sup_end.as_raw_fd(), &mut buf, sys::MAX_READY_FDS).map_err(|e| {
+            if moved && let Some(cg) = cgroup_session {
+                let _ = crate::limits::kill_session(cg);
+            }
+            anyhow::Error::from(e).context("waiting for sandbox setup")
+        })?;
     if ready.truncated {
         bail_cleanup!("sandbox init sent an oversized setup message");
     }
@@ -5529,8 +5703,23 @@ fn start_namespaces(
     // The sandbox root comes from init itself, passed with READY (D25): by
     // now init is non-dumpable (D6), so `/proc/<init>/root` is out of reach,
     // and before `GO` it would still be the host root.
-    let root = ready_root.ok_or_else(|| anyhow!("sandbox init sent READY without its root fd"))?;
-    if !fs::File::from(root.try_clone()?).metadata()?.is_dir() {
+    let root =
+        match ready_root.ok_or_else(|| anyhow!("sandbox init sent READY without its root fd")) {
+            Ok(root) => root,
+            Err(e) => {
+                if moved && let Some(cg) = cgroup_session {
+                    let _ = crate::limits::kill_session(cg);
+                }
+                return Err(e);
+            }
+        };
+    let is_dir = fs::File::from(root.try_clone()?)
+        .metadata()
+        .is_ok_and(|m| m.is_dir());
+    if !is_dir {
+        if moved && let Some(cg) = cgroup_session {
+            let _ = crate::limits::kill_session(cg);
+        }
         bail!("sandbox root descriptor is not a directory");
     }
     let exec_ns = NsFds {
@@ -6179,6 +6368,15 @@ fn own_memory_events_path() -> PathBuf {
     Path::new("/sys/fs/cgroup")
         .join(rel.trim_start_matches('/'))
         .join("memory.events")
+}
+
+/// Read `oom_kill` from the session cgroup's `memory.events`
+/// (via the dirfd, no path races). Returns `None` when unreadable.
+fn read_oom_kill_from_session(setup: &crate::limits::ScopeSetup) -> Option<u64> {
+    read_oom_kill(
+        &std::path::PathBuf::from("/proc/self/fd")
+            .join(format!("{}/memory.events", setup.session_fd.as_raw_fd())),
+    )
 }
 
 /// The OOM kills between two reads; `None` when either read failed (the

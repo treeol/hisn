@@ -383,12 +383,16 @@ pub fn cleanup_stale(roots: &[PathBuf], uid: u32) {
             None => {
                 // No dir at all: only the (monotonic) age gate
                 // can prove staleness. 0.7.0 Gate B2: use
-                // ActiveEnterTimestampMonotonic (seconds since
-                // boot, timezone-free) against CLOCK_MONOTONIC —
-                // the old wall-clock parse compared local time
-                // against UTC and was off by the UTC offset.
+                // ActiveEnterTimestampMonotonic (microseconds
+                // since boot, timezone-free) against
+                // CLOCK_MONOTONIC — the old wall-clock parse
+                // compared local time against UTC and was off by
+                // the UTC offset. Gate B2 round 2: the polarity
+                // was inverted (a negated call marked YOUNG
+                // units as stale); now an OLD unit is the stale
+                // one. Unqueryable ⇒ false ⇒ never stale (safe).
                 let _ = dir;
-                !unit_older_than_monotonic(&systemctl, &unit, 30)
+                unit_older_than_monotonic(&systemctl, &unit, 30)
             }
         };
         if !no_live_dir {
@@ -740,15 +744,15 @@ pub fn kill_session(session_fd: &OwnedFd) -> io::Result<()> {
 /// the cgroup empties). Used by both the normal stop path and
 /// `SessionGuard::drop` (abnormal teardown).
 ///
-/// 0.7.0 Gate B2 (plan §3): also `rmdir` `session/` when empty
-/// (best-effort). The rmdir goes through the directory fd via
-/// `/proc/self/fd/<n>`, which the kernel resolves to the cgroup
-/// dir; a non-empty dir fails silently (the scope shutdown
-/// removes it anyway).
+/// Plan §3 also says hisn rmdirs `session/` when empty; that
+/// happens in `cleanup_stale` on the real cgroup path (an fd-path
+/// `remove_dir` through `/proc/self/fd/N` fails with ENOTDIR —
+/// `rmdir` does not follow the final magic symlink), so here we
+/// only kill + drain. The scope shutdown removes the cgroup
+/// tree regardless.
 pub fn stop_cgroup(session_fd: &OwnedFd, init_pid: i32) {
     let _ = kill_session(session_fd);
     let _ = wait_unpopulated(session_fd, init_pid);
-    let _ = std::fs::remove_dir(format!("/proc/self/fd/{}", session_fd.as_raw_fd()));
 }
 
 /// Poll `session/cgroup.events` until `populated 0` (bounded

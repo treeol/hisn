@@ -183,6 +183,9 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
             let uid = rustix::process::getuid().as_raw();
             let roots =
                 session::runtime_roots(std::env::var("XDG_RUNTIME_DIR").ok().as_deref(), uid);
+            // 0.7.0 Gate B2 (second round): stale-scope cleanup
+            // from the same site as stale dir cleanup (F9).
+            hisn::limits::cleanup_stale(&roots, uid);
             let reg_root = hisn::registry::registry_root(uid);
             let id = session::resolve_session_arg(&roots, &reg_root, &a.session)?;
             let dir = session::find_session(&roots, &id)?;
@@ -511,6 +514,9 @@ fn ls(
 ) -> Result<ExitCode> {
     let uid = rustix::process::getuid().as_raw();
     let roots = session::runtime_roots(std::env::var("XDG_RUNTIME_DIR").ok().as_deref(), uid);
+    // 0.7.0 (plan §3, F9): stale-scope cleanup runs from the
+    // same sites as stale session-dir cleanup. Best-effort.
+    hisn::limits::cleanup_stale(&roots, uid);
     match session_id {
         Some(id) => {
             let r = client_request_with_seat(id, json!({"op":"list"}), seat_token_file)?;

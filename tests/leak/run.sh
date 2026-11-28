@@ -4468,9 +4468,9 @@ for line in sys.stdin:
       esac
       # Fresh exec + detached exec + in-sandbox service: all in session/
       # at their first observable moment (host-side /proc/<pid>/cgroup).
-      # The same `0::/` view from every workload tree (plan §7 R4):
-      # a normal exec, a detached exec, an in-sandbox service,
-      # and init itself. Each check below goes through the probe
+      # The same `0::/` view from every measured tree (plan §7 R4):
+      # a normal exec, a detached exec, and an exec in the
+      # service's session. Each check below goes through the probe
       # so a failing exec never has to be parsed for its output.
       # CX2 is defined at LIM setup (inside the session cwd).
       # Each view below is an EXACT `0::/` (Gate S2: a substring
@@ -4624,11 +4624,10 @@ EOF
       #   into the service's own session (LIM_SVC_VIEW). The
       #   service process itself writes nothing; this is the
       #   shared-tree evidence, labelled as such (re-check #2).
-      # - init: NOT directly probed (lim-$$ is --detach with no
-      #   main command; /proc/1/cgroup inside is only reachable
-      #   via an exec, which is what's measured). The label
-      #   retains "init" as the plan's R4 family name; the
-      #   measured trees are the three above.
+      # - init: NOT directly probed and not named in the label
+      #   (lim-$$ is --detach with no main command; /proc/1/cgroup
+      #   inside is only reachable via an exec, which is what's
+      #   measured). The measured trees are the three above.
       LIM_ALL_VIEWS_OK=0
       if [ "$LIM_VIEW_OK" = 1 ] && [ "$LIM_DEXIT" = 1 ] && [ "$LIM6_OK" = 1 ] && [ "$LIM_SVC_VIEW" = "0::/" ]; then
         LIM_ALL_VIEWS_OK=1

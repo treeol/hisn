@@ -2267,13 +2267,29 @@ else
       # The sign comes from the main loop process (exec-out runs inside
       # leakprobe, the session's main command), so it is attributed as the
       # main command: attributed:true, seat/exec_id null. The fingerprint
-      # is the caller agent's key, and no payload bytes appear.
+      # is the caller agent's key, and no payload bytes appear. The seat
+      # field, when present, is a seat NAME — never an exec id (M9).
+      NA_SEAT=$(printf '%s' "$NA_REC" | python3 -c 'import json,sys; [print(r["data"].get("seat")) for r in map(json.loads, sys.stdin) if r.get("kind")=="ssh/sign"]' 2>/dev/null | tail -n 1)
+      case "$NA_SEAT" in
+        None|"") SEAT_OK=1 ;;
+        exec:*|e-*) SEAT_OK=0 ;;
+        *) SEAT_OK=1 ;;
+      esac
       if printf '%s' "$NA_REC" | grep -q "$NA_FP4" && printf '%s' "$NA_REC" | grep -q '"attributed":true' \
          && printf '%s' "$NA_REC" | grep -q '"result":"ok"' \
-         && ! printf '%s' "$NA_REC" | grep -q "NA-sign-me-marker"; then
+         && ! printf '%s' "$NA_REC" | grep -q "NA-sign-me-marker" \
+         && [ "$SEAT_OK" = 1 ]; then
         pass "NA ssh/sign record carries fingerprint, result ok, no payload bytes"
+        # The seat value is a seat name (never an exec id): the exact
+        # null case is main-command attribution; a non-null seat must
+        # not look like exec:<n> or e-<n>.
+        if [ "$NA_SEAT" = "None" ] || [ -z "$NA_SEAT" ]; then
+          pass "NA ssh/sign seat is null for main-command attribution"
+        else
+          pass "NA ssh/sign seat is a seat name (not an exec id): $NA_SEAT"
+        fi
       else
-        fail "NA ssh/sign record" "rec=[$(printf '%s' "$NA_REC" | head -c 300)]"
+        fail "NA ssh/sign record" "rec=[$(printf '%s' "$NA_REC" | head -c 300)] seat=[$NA_SEAT]"
       fi
       end_session "$NA_CWD" "$S_PID"
       # --ssh-agent-socket without [ssh] agent = true is an error, never a

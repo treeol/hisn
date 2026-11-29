@@ -5344,13 +5344,13 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
                     // attribute to that tree's exec (if it is an
                     // exec); otherwise null + false.
                     let live = shared_for_oom.live_workload_trees(has_main);
-                    let exec_id = if live.len() == 1 {
-                        // The single tree is "e-<n>" exactly when
-                        // the exec table holds that exec.
-                        live[0].strip_prefix("e-").map(str::to_owned)
-                    } else {
-                        None
-                    };
+                    // Plan §4: `exec_id: "e-<n>"|null`. A single
+                    // alive tree attributes only when it is an
+                    // exec (the "e-" check); a lone main command
+                    // or service is unattributed. `live_workload_trees`
+                    // already emits execs as "e-<n>".
+                    let exec_id = (live.len() == 1 && live[0].starts_with("e-"))
+                        .then(|| live[0].clone());
                     let attributed = exec_id.is_some();
                     journal_oom.limits_oom(count, prev_memory_max, exec_id.as_deref(), attributed);
                     *last_oom_clone.lock().expect("last_oom") = cur;

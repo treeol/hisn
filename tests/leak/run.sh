@@ -4777,9 +4777,16 @@ for s in json.load(sys.stdin)["sessions"]:
           timeout 30 "$HISN" exec --session "limcrash-$$" -- sleep 120 >/dev/null 2>&1 &
           SLEEPER_PID=$!
           sleep 1
-          # Positive control: the sleeper's host pid is in the
-          # scope cgroup, and the scope is ACTIVE.
-          if ! grep -q "hisn-limcrash-$$.scope/session" "/proc/$(pgrep -P $SLEEPER_PID 2>/dev/null | head -n 1)/cgroup" 2>/dev/null; then
+          # Positive control: poll until the sleeper's host pid
+          # is in session/, and the scope is ACTIVE.
+          limcrash_ctrl=0
+          for i in 1 2 3 4 5; do
+            SLEEPER_SANDBOX=$(pgrep -P $SLEEPER_PID 2>/dev/null | head -n 1)
+            [ -n "$SLEEPER_SANDBOX" ] && grep -q "hisn-limcrash-$$.scope/session" "/proc/$SLEEPER_SANDBOX/cgroup" 2>/dev/null && { limcrash_ctrl=1; break; }
+            sleep 1
+          done
+          systemctl --user is-active --quiet "hisn-limcrash-$$.scope" || limcrash_ctrl=0
+          if [ "$limcrash_ctrl" != 1 ]; then
             fail "LIM crash recovery leaves no scope" "sleeper not in session/ (control failed)"
           fi
           # SIGKILL the supervisor (the --detach launcher reaped).

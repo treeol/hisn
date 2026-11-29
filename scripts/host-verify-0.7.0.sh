@@ -60,7 +60,13 @@ __limits | __sign | __e2e067)
     # --- Step 2 cgroup-view checks (needs systemd user + cgroup v2) ---
     # R1: the skip is checked BEFORE any step runs. Its exact form is
     # "E2E: pass=<n> fail=<n> skip=1" so the parent counts SKIP, not PASS.
-    if [ ! -d /sys/fs/cgroup ] || [ ! -w /sys/fs/cgroup/cgroup.procs ]; then
+    # The resource check mirrors the leak suite's LIM leg: the root
+    # cgroup.procs is root-owned on every normal host, so testing IT
+    # for writability would skip on every non-root host.
+    if [ ! -d /sys/fs/cgroup ] || [ ! -r /sys/fs/cgroup/cgroup.controllers ] \
+      || ! grep -qw memory /sys/fs/cgroup/cgroup.controllers \
+      || ! grep -qw pids /sys/fs/cgroup/cgroup.controllers \
+      || ! grep -qw cpu /sys/fs/cgroup/cgroup.controllers; then
       echo "INFO  limits scope/cgroup unavailable on this host; this leg skips"
       echo "E2E: pass=$P fail=$F skip=1"
       exit 0

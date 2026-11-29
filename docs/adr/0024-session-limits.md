@@ -33,8 +33,8 @@ Key properties:
   `memory.max` or `cgroup.procs` of `session/`, `supervisor/`, or
   the scope.
 - **Watchers.** The supervisor watches `memory.events` (OOM kills,
-  attributed to write to a single live workload tree where
-  unambiguous — `unattributed` otherwise) and hierarchical
+  attributed to a single live workload tree where unambiguous —
+  `unattributed` otherwise) and hierarchical
   `pids.events`; both are journaled (`limits/oom`, `limits/pids-max`)
   so a stop records `cause: "oom"` when init is the victim.
 - **ssh signing attribution.** Signing attribution is pinned by

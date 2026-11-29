@@ -570,8 +570,7 @@ impl ExecClient {
             let correlated = body
                 .split_once(' ')
                 .and_then(|(their_id, rest)| {
-                    (their_id.trim().parse::<u64>().ok() == Some(id))
-                        .then_some(rest.trim_start())
+                    (their_id.trim().parse::<u64>().ok() == Some(id)).then_some(rest.trim_start())
                 })
                 .map(|rest| !rest.is_empty())
                 .unwrap_or(false);
@@ -1133,10 +1132,7 @@ fn child_c(ctx: &ExecContext, spec: &ExecSpec, fds: Vec<OwnedFd>, self_move: boo
     // root), which is why it sits at the end of the namespace
     // sequence.
     if ctx.cgroup_session.is_some() {
-        step(
-            "unshare(cgroup)",
-            sys::unshare(libc::CLONE_NEWCGROUP),
-        );
+        step("unshare(cgroup)", sys::unshare(libc::CLONE_NEWCGROUP));
     }
     step("chdir", std::env::set_current_dir("/"));
     // D25: the sandbox root is established twice (setns(mnt) sets root and
@@ -2255,7 +2251,10 @@ mod tests {
         // an id-less "err bad request line" proves nothing about
         // which request it answers — poison it. Same for the old
         // bare "err fork: ..." shape.
-        for raw in ["err bad request line", "err fork: Resource temporarily unavailable"] {
+        for raw in [
+            "err bad request line",
+            "err fork: Resource temporarily unavailable",
+        ] {
             let (sup, helper) = sys::socketpair_seqpacket().unwrap();
             let t = std::thread::spawn(move || {
                 let mut buf = vec![0u8; 64 * 1024];

@@ -910,11 +910,7 @@ pub fn parse_pids_max(text: &str) -> Option<u64> {
 /// Read `<name>` from the session cgroup via the dirfd
 /// (`/proc/self/fd/<fd>/<name>`). `None` when unreadable.
 fn read_cgroup_file(session_fd: &OwnedFd, name: &str) -> Option<String> {
-    let path = format!(
-        "/proc/self/fd/{}/{}",
-        session_fd.as_raw_fd(),
-        name
-    );
+    let path = format!("/proc/self/fd/{}/{}", session_fd.as_raw_fd(), name);
     std::fs::read_to_string(path).ok()
 }
 

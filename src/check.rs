@@ -707,10 +707,12 @@ pub fn capabilities() -> serde_json::Value {
         Capability::yes("journal-wait"),
         Capability::yes("caller-agent-socket"),
         // 0.7.0: session limits (cgroup v2). A static binary fact,
-        // like `ssh-agent`/`services` — the code path exists in
-        // this binary; an older running supervisor may still
-        // refuse it (documented in EXTERNAL-CALLERS.md). Never a
-        // host probe: `hisn check` does not probe systemd-run.
+        // like `ssh-agent`/`services` — the code paths exist in this
+        // binary. Unlike those, it is not host-gated: limits are
+        // applied at session start (a new supervisor inside a
+        // systemd scope); `hisn check` never probes systemd-run for
+        // side-effect freedom, and EXTERNAL-CALLERS.md documents the
+        // difference between "implemented" and "usable".
         Capability::yes("session-limits"),
     ];
     serde_json::json!({

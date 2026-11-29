@@ -5412,101 +5412,105 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
         let pids_watcher = limits.pids.is_some();
         let mut handles: Vec<thread::JoinHandle<()>> = Vec::new();
         if memory_watcher {
-        let shared_for_oom = std::sync::Arc::clone(&shared);
-        let stop_oom = std::sync::Arc::clone(&watcher_stop);
-        let last_oom_clone = std::sync::Arc::clone(&last_oom_kill);
-        let seen_clone = std::sync::Arc::clone(&oom_seen_since);
-        let journal_oom = shared.journal.plain_clone();
-        let cg_oom = cg.try_clone().context("duplicating session cgroup fd for oom watcher")?;
-        let memory_max = limits.memory_bytes.unwrap_or(0);
-        handles.push(thread::spawn(move || {
-            let _ = sig::block(&[
-                libc::SIGTERM,
-                libc::SIGINT,
-                libc::SIGHUP,
-                libc::SIGWINCH,
-                libc::SIGCHLD,
-            ]);
-            let mut prev: Option<u64> = *last_oom_clone.lock().expect("last_oom");
-            // The emit step, extracted so the loop and the final
-            // read share it: every positive delta gets one record.
-            let emit = |d: u64, prev: &mut Option<u64>, cur: Option<u64>| {
-                let live = shared_for_oom.live_workload_trees(has_main);
-                let exec_id = crate::limits::attribute_oom(&live);
-                let attributed = exec_id.is_some();
-                journal_oom.limits_oom(d, memory_max, exec_id.as_deref(), attributed);
-                seen_clone.store(true, std::sync::atomic::Ordering::SeqCst);
-                *last_oom_clone.lock().expect("last_oom") = cur;
-                *prev = cur;
-            };
-            loop {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                if stop_oom.load(std::sync::atomic::Ordering::SeqCst) {
-                    break;
-                }
-                let cur = crate::limits::read_oom_kill_fd(&cg_oom);
-                let d = crate::limits::counter_delta(prev, cur);
-                if cur.is_some() {
-                    prev = cur;
-                }
-                if d.is_some_and(|d| d > 0) {
-                    // 4 attribution via the single tested pure
-                    // function (Gate B3: no divergent inline copy).
-                    emit(d.unwrap_or(0), &mut prev, cur);
-                }
-            }
-            // Final read: a kill that landed between the last
-            // tick and `watcher_stop` (a fast OOM ends the
-            // session within one 100 ms tick) must still get its
-            // `limits/oom` record (Gate: sub-100 ms OOM).
-            let cur = crate::limits::read_oom_kill_fd(&cg_oom);
-            if let Some(d) = crate::limits::counter_delta(prev, cur).filter(|&d| d > 0) {
-                emit(d, &mut prev, cur);
-            }
-        }));
-        }
-        if pids_watcher {
-        let stop_pids = std::sync::Arc::clone(&watcher_stop);
-        let journal_pids = shared.journal.plain_clone();
-        let cg_pids = cg.try_clone().context("duplicating session cgroup fd for pids watcher")?;
-        let pids_max_cfg = limits.pids.unwrap_or(0);
-        handles.push(thread::spawn(move || {
-            let _ = sig::block(&[
-                libc::SIGTERM,
-                libc::SIGINT,
-                libc::SIGHUP,
-                libc::SIGWINCH,
-                libc::SIGCHLD,
-            ]);
-            let mut prev = crate::limits::read_pids_max_fd(&cg_pids);
-            let mut last_emit: Option<std::time::Instant> = None;
-            let mut pending: Option<u64> = None;
-            loop {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                if stop_pids.load(std::sync::atomic::Ordering::SeqCst) {
-                    break;
-                }
-                let cur = crate::limits::read_pids_max_fd(&cg_pids);
-                let d = crate::limits::counter_delta(prev, cur);
-                if cur.is_some() {
-                    prev = cur;
-                }
-                if d.is_some_and(|d| d > 0) {
-                    pending = Some(cur.unwrap_or(0));
-                    let may_emit = last_emit
-                        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5));
-                    if may_emit {
-                        journal_pids.limits_pids_max(pids_max_cfg, pending.take().unwrap_or(0));
-                        last_emit = Some(std::time::Instant::now());
+            let shared_for_oom = std::sync::Arc::clone(&shared);
+            let stop_oom = std::sync::Arc::clone(&watcher_stop);
+            let last_oom_clone = std::sync::Arc::clone(&last_oom_kill);
+            let seen_clone = std::sync::Arc::clone(&oom_seen_since);
+            let journal_oom = shared.journal.plain_clone();
+            let cg_oom = cg
+                .try_clone()
+                .context("duplicating session cgroup fd for oom watcher")?;
+            let memory_max = limits.memory_bytes.unwrap_or(0);
+            handles.push(thread::spawn(move || {
+                let _ = sig::block(&[
+                    libc::SIGTERM,
+                    libc::SIGINT,
+                    libc::SIGHUP,
+                    libc::SIGWINCH,
+                    libc::SIGCHLD,
+                ]);
+                let mut prev: Option<u64> = *last_oom_clone.lock().expect("last_oom");
+                // The emit step, extracted so the loop and the final
+                // read share it: every positive delta gets one record.
+                let emit = |d: u64, prev: &mut Option<u64>, cur: Option<u64>| {
+                    let live = shared_for_oom.live_workload_trees(has_main);
+                    let exec_id = crate::limits::attribute_oom(&live);
+                    let attributed = exec_id.is_some();
+                    journal_oom.limits_oom(d, memory_max, exec_id.as_deref(), attributed);
+                    seen_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                    *last_oom_clone.lock().expect("last_oom") = cur;
+                    *prev = cur;
+                };
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    if stop_oom.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    let cur = crate::limits::read_oom_kill_fd(&cg_oom);
+                    let d = crate::limits::counter_delta(prev, cur);
+                    if cur.is_some() {
+                        prev = cur;
+                    }
+                    if d.is_some_and(|d| d > 0) {
+                        // 4 attribution via the single tested pure
+                        // function (Gate B3: no divergent inline copy).
+                        emit(d.unwrap_or(0), &mut prev, cur);
                     }
                 }
-            }
-            // Trailing flush: a burst tail inside the 5 s window
-            // is never dropped (Gate B3).
-            if let Some(v) = pending {
-                journal_pids.limits_pids_max(pids_max_cfg, v);
-            }
-        }));
+                // Final read: a kill that landed between the last
+                // tick and `watcher_stop` (a fast OOM ends the
+                // session within one 100 ms tick) must still get its
+                // `limits/oom` record (Gate: sub-100 ms OOM).
+                let cur = crate::limits::read_oom_kill_fd(&cg_oom);
+                if let Some(d) = crate::limits::counter_delta(prev, cur).filter(|&d| d > 0) {
+                    emit(d, &mut prev, cur);
+                }
+            }));
+        }
+        if pids_watcher {
+            let stop_pids = std::sync::Arc::clone(&watcher_stop);
+            let journal_pids = shared.journal.plain_clone();
+            let cg_pids = cg
+                .try_clone()
+                .context("duplicating session cgroup fd for pids watcher")?;
+            let pids_max_cfg = limits.pids.unwrap_or(0);
+            handles.push(thread::spawn(move || {
+                let _ = sig::block(&[
+                    libc::SIGTERM,
+                    libc::SIGINT,
+                    libc::SIGHUP,
+                    libc::SIGWINCH,
+                    libc::SIGCHLD,
+                ]);
+                let mut prev = crate::limits::read_pids_max_fd(&cg_pids);
+                let mut last_emit: Option<std::time::Instant> = None;
+                let mut pending: Option<u64> = None;
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    if stop_pids.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    let cur = crate::limits::read_pids_max_fd(&cg_pids);
+                    let d = crate::limits::counter_delta(prev, cur);
+                    if cur.is_some() {
+                        prev = cur;
+                    }
+                    if d.is_some_and(|d| d > 0) {
+                        pending = Some(cur.unwrap_or(0));
+                        let may_emit = last_emit
+                            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5));
+                        if may_emit {
+                            journal_pids.limits_pids_max(pids_max_cfg, pending.take().unwrap_or(0));
+                            last_emit = Some(std::time::Instant::now());
+                        }
+                    }
+                }
+                // Trailing flush: a burst tail inside the 5 s window
+                // is never dropped (Gate B3).
+                if let Some(v) = pending {
+                    journal_pids.limits_pids_max(pids_max_cfg, v);
+                }
+            }));
         }
         handles
     } else {
@@ -8204,13 +8208,25 @@ mod tests {
         // must keep every entry, not drop it.
         let now = std::time::Instant::now();
         let mut recent = vec![
-            (now.checked_sub(std::time::Duration::from_millis(1)).unwrap_or(now), 1u64),
-            (now.checked_sub(std::time::Duration::from_millis(50)).unwrap_or(now), 2u64),
+            (
+                now.checked_sub(std::time::Duration::from_millis(1))
+                    .unwrap_or(now),
+                1u64,
+            ),
+            (
+                now.checked_sub(std::time::Duration::from_millis(50))
+                    .unwrap_or(now),
+                2u64,
+            ),
         ];
         Shared::retain_recent_exits(&mut recent, now, u64::MAX);
         assert_eq!(recent.len(), 2, "underflow must keep everything");
         // A normal window still prunes old entries.
-        let mut old = vec![(now.checked_sub(std::time::Duration::from_secs(10)).unwrap_or(now), 3u64)];
+        let mut old = vec![(
+            now.checked_sub(std::time::Duration::from_secs(10))
+                .unwrap_or(now),
+            3u64,
+        )];
         Shared::retain_recent_exits(&mut old, now, 5);
         assert!(old.is_empty());
     }
@@ -8219,18 +8235,33 @@ mod tests {
     fn oom_cause_table() {
         use super::init::StatusDetail::{Code, Signal};
         // OOM kill: folded or direct SIGKILL + seen + not self-initiated.
-        assert_eq!(super::oom_cause(Some(Signal(9)), true, false, false, false), "oom");
-        assert_eq!(super::oom_cause(Some(Code(137)), true, false, false, false), "oom");
+        assert_eq!(
+            super::oom_cause(Some(Signal(9)), true, false, false, false),
+            "oom"
+        );
+        assert_eq!(
+            super::oom_cause(Some(Code(137)), true, false, false, false),
+            "oom"
+        );
         // No increase observed: no override (a self-inflicted
         // `kill -9` / `exit(137)` stays command-signal).
-        assert_eq!(super::oom_cause(Some(Signal(9)), false, false, false, false), "init-lost");
+        assert_eq!(
+            super::oom_cause(Some(Signal(9)), false, false, false, false),
+            "init-lost"
+        );
         assert_eq!(
             super::oom_cause(Some(Code(137)), false, false, false, false),
             "command-signal"
         );
         // Self-initiated stops win even with an OOM kill.
-        assert_eq!(super::oom_cause(Some(Signal(9)), true, true, false, false), "stop-request");
-        assert_eq!(super::oom_cause(Some(Signal(9)), true, false, true, false), "idle-expired");
+        assert_eq!(
+            super::oom_cause(Some(Signal(9)), true, true, false, false),
+            "stop-request"
+        );
+        assert_eq!(
+            super::oom_cause(Some(Signal(9)), true, false, true, false),
+            "idle-expired"
+        );
         assert_eq!(
             super::oom_cause(Some(Signal(9)), true, false, false, true),
             "supervisor-signal"

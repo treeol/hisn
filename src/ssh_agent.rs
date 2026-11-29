@@ -479,7 +479,8 @@ pub fn bind_proxy_socket(socket_path: &Path) -> Result<UnixListener> {
 /// attributed process still exists, closing the exit+pid-reuse
 /// window. `None` = `SO_PEERPIDFD` unavailable (kernel < 6.5);
 /// the fallback is the credential walk alone, as documented.
-pub type AttributionFn = Arc<dyn Fn(i32, Option<&std::os::fd::OwnedFd>) -> (Attribution, Option<Role>) + Send + Sync>;
+pub type AttributionFn =
+    Arc<dyn Fn(i32, Option<&std::os::fd::OwnedFd>) -> (Attribution, Option<Role>) + Send + Sync>;
 
 /// Block 4: classify the result of `peer_pidfd` on one socket.
 pub(crate) enum PidfdClass {
@@ -543,8 +544,7 @@ pub fn spawn_accept_loop(
                     let fd = std::os::unix::io::AsRawFd::as_raw_fd(&s);
                     let (attr, role, resolver) = match &attribute {
                         Some(f) => {
-                            let peer_pid =
-                                crate::sys::peer_cred(fd).map(|(p, _)| p).unwrap_or(-1);
+                            let peer_pid = crate::sys::peer_cred(fd).map(|(p, _)| p).unwrap_or(-1);
                             // Block 4: pin the peer by pidfd at accept.
                             // Only ENOPROTOOPT/EOPNOTSUPP (kernel < 6.5)
                             // degrade to the documented 0.6.7 walk; any
@@ -570,8 +570,7 @@ pub fn spawn_accept_loop(
                                 // Degraded only (Failed returned above).
                                 let (at, ro) = f(peer_pid, None);
                                 let ff = Arc::clone(f);
-                                let resolver: RoleResolver =
-                                    Arc::new(move || ff(peer_pid, None).1);
+                                let resolver: RoleResolver = Arc::new(move || ff(peer_pid, None).1);
                                 (at, ro, Some(resolver))
                             } else {
                                 let p = peer_pidfd.unwrap();

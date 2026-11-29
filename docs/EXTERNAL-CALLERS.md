@@ -1,10 +1,10 @@
-# Driving hisn from an external service (0.6.5)
+# Driving hisn from an external service (0.7.0)
 
 This guide is for a service that hosts hisn sessions for several people and
 talks to hisn only through the CLI, for example over non-interactive SSH. It
 complements [Driving hisn from a program](sessions.md#driving-hisn-from-a-program)
 and [CONTROL-PROTOCOL](CONTROL-PROTOCOL.md). Everything here exists in 0.6.3;
-what 0.6.4 or 0.6.5 will replace is marked.
+what later releases replace is marked (0.6.4, 0.6.5, 0.6.7, 0.7.0).
 
 ## Node setup
 
@@ -58,9 +58,13 @@ With `--json`, a failure of `run --detach`, `stop`, `seat`, `rootfs list`,
 `{"schema":"hisn-error/v1","code":"E_...","message":"..."}` and exits with the
 status the plain command uses (125 for a hisn error). The codes are `E_RUN`,
 `E_START_FAILED`, `E_STOP...`, `E_SEAT`, `E_ROOTFS`, `E_LS`, `E_JOURNAL`,
-`E_CURSOR_RESET` and `E_CURSOR_GAP`. `hisn exec` has no `--json`; `inspect
+`E_CURSOR_RESET` and `E_CURSOR_GAP`, plus `E_LIMITS_UNAVAILABLE` (0.7.0 —
+a limits session that cannot be set up; exit 125, no session directory).
+`hisn exec` has no `--json`; `inspect
 --json`, `list --json` and the other control-socket commands keep printing the
-raw `{"ok":false,...}` response on stdout.
+raw `{"ok":false,...}` response on stdout. The linger warning at
+limits-session start goes to **stderr** — it never corrupts
+`run --detach --json` stdout (one `hisn-run/v1` object).
 
 `seat --json` may be given before or after the subcommand.
 
@@ -267,18 +271,6 @@ hisn profile validate --json ./hisn.toml
   when the host cannot provide systemd-run / cgroup v2 delegation.
   `protocol_revision` is what the supervisor speaks; `declared_protocol_version`
   is what existing commands declare (3, unchanged since 0.6.3).
-
-## Session limits and detached-session linger (0.7.0)
-
-`[limits]` in a profile (or `--memory/--cpus/--pids` on the command line)
-puts the session under cgroup v2 limits inside a transient systemd user
-scope ("Mechanism S", ADR 0024). Fail-closed: a limits session that
-cannot be set up exits 125 `E_LIMITS_UNAVAILABLE` and leaves no session
-directory. Detached limits sessions are transient units: **they do not
-survive logout unless linger is enabled** (`loginctl enable-linger
-$USER`); if linger is off, hisn prints a warning (not a failure) at
-limits-session start. Foreground limits sessions are unaffected. A
-session with no limits runs exactly as in 0.6.7.
 - `profile validate --json` (0.6.7) reports **all** post-parse errors in
   deterministic, dedup'd order (version, policy, every surface table,
   resolve/plan); a TOML parse failure stops with exactly one error. The
@@ -288,6 +280,22 @@ session with no limits runs exactly as in 0.6.7.
   `column` are 1-based and present when the TOML deserializer knows them.
   `code` is `E_PROFILE_PARSE` (syntax, type or unknown-key errors) or
   `E_PROFILE_VALUE` (validation failures and resolve/plan failures).
+  `warnings` is reserved (`[]` today). Text output without `--json` is
+  byte-identical to earlier releases.
+
+## Session limits and detached-session linger (0.7.0)
+
+`[limits]` in a profile (or `--memory/--cpus/--pids` on the command line)
+puts the session under cgroup v2 limits inside a transient systemd user
+scope ("Mechanism S", ADR 0024). Fail-closed: a limits session that
+cannot be set up exits 125 `E_LIMITS_UNAVAILABLE` and leaves no session
+directory. Detached limits sessions are transient units: **they do not
+survive logout unless linger is enabled** (`loginctl enable-linger
+$USER`); if linger is off, hisn prints a warning (not a failure) to
+**stderr** at limits-session start — it never corrupts
+`run --detach --json` stdout. Foreground limits sessions are unaffected
+(the user manager's lifetime only matters to detached units). A session
+with no limits runs exactly as in 0.6.7.
   `warnings` is reserved (`[]` today). Text output without `--json` is
   byte-identical to earlier releases.
 
@@ -318,8 +326,11 @@ signs as its seat (owner/member allowed, observer refused with
 owner, and an orphan, reparented-to-init, over-deep, or unreadable client
 is refused with `attributed: false`. The walk is racy against pid reuse —
 a client that exits and whose pid is recycled between accept and walk
-could be misattributed; the role is re-checked per sign, and a pidfd
-(`SO_PEERPIDFD`) hardening is deferred. Identity listing (type 11) stays
+could be misattributed; the role is re-checked per sign. **As of 0.7.0
+the pidfd hardening shipped:** `SO_PEERPIDFD` (kernel ≥ 6.5) pins the
+signing peer at accept, and the attribution is discarded if the peer is
+dead (zombies count as dead). Below 6.5 the walk above is the documented
+degraded path. Identity listing (type 11) stays
 ungated; add/remove/lock keep today's tracing-only logging, and refused
 non-sign message types are not journaled.
 
@@ -335,13 +346,16 @@ TERM/INT/HUP that the supervisor itself took (sender unknown).
 | `stop-request` | `hisn stop` (state `stopping` or `stopped`) |
 | `command-signal` | the command was killed by a signal: the status is `128+N` (init folds the signal into the exit code, as `hisn run` does), reported with `signal` and `signal_name`; a program that itself exits 129..192 is indistinguishable |
 | `command-exit` | the command exited (`exit_code`) |
+| `oom` | init — or the last workload under it — was killed by the OOM killer (0.7.0, limits sessions only; the status is `137`) |
 | `init-lost` | no exit status could be read, or init itself died by a signal |
 
 Also `duration_ms` and, when `memory.events` is readable, `oom_kill_delta` (the
 OOM kills in the supervisor's cgroup since start; absent when unreadable, and
 only meaningful with one cgroup per session). A supervisor killed with SIGKILL
 or a host that loses power writes no record; the session then shows as
-`crashed` in `ls --json`.
+`crashed` in `ls --json`. A limits session also carries `limits/applied`
+(spec, journal id, spawn path, `cgroup2 mounted`), `limits/oom` (per-reason
+counters, attribution), and `limits/pids-max` records when the watchers fire.
 
 ## Open mode
 

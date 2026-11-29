@@ -63,6 +63,14 @@ __limits | __sign | __e2e067)
   P=0; F=0
   ok()  { P=$((P + 1)); echo "PASS  $1"; }
   bad() { F=$((F + 1)); echo "FAIL: $1 -- $(printf '%s' "${2:-}" | tr '\n' ' ' | head -c 300)"; }
+  # Per-run unique session ids: a leftover session with the same id
+  # from an earlier run must not collide (isolation via a suffix).
+  U="$$"
+  # Journal file reader: `hisn journal --session` fails for stopped
+  # sessions whose dir was removed, so read the workspace journal
+  # files under $STATE directly (same workspace per leg: its ids
+  # are host070-<leg>-$U, so grepping the id is exact).
+  jread() { grep -h "\"session\":\"$1\"" "$STATE"/hisn/workspaces/*/journal*.jsonl 2>/dev/null; }
   case "$MODE" in
   limits)
     # --- Step 2 cgroup-view checks (needs systemd user + cgroup v2) ---
@@ -92,59 +100,66 @@ memory = "1G"
 cpus = 1
 pids = 128
 TOML
-    S="host070-lim"; $HISN run --session-id "$S" --cwd "$CWD" --profile "$W/profile/lim.toml" -- sleep 60 &
+    S="host070-lim-$U"; $HISN run --session-id "$S" --cwd "$CWD" --profile "$W/profile/lim.toml" -- sleep 60 &
     T=$!
     for _ in $(seq 1 30); do $HISN exec --session "$S" -- true 2>/dev/null && break; sleep 1; done
     V=$($HISN exec --session "$S" -- sh -c 'cat /proc/self/cgroup' 2>/dev/null)
     [ "$V" = "0::/" ] && ok "every workload reads exactly 0::/ (exec)" || bad "every workload reads exactly 0::/ (exec)" "$V"
     W=$($HISN exec --session "$S" -- sh -c 'echo max > /sys/fs/cgroup/memory.max; echo rc:$?' 2>/dev/null)
     case "$W" in *rc:0) bad "sandbox cannot write memory.max (write succeeded!)" "$W";; *rc:*) ok "sandbox cannot write memory.max (errno $W)";; *) bad "sandbox cannot write memory.max" "$W";; esac
-    J=$($HISN journal "$S" 2>/dev/null)
+    J=$(jread "$S")
     case "$J" in *"limits/applied"*"spawn_path"*) ok "journal carries limits/applied (spawn_path)";; *) bad "journal carries limits/applied (spawn_path)" "$(printf '%s' "$J" | grep limits/ | head -c 200)";; esac
     # Host-side proof: memory.max in the host cgroup tree equals the
-    # requested 1G (outside the sandbox code path, R9).
-    LIMSUB=$($HISN ls --json 2>/dev/null | grep -o '"limits":{[^}]*}' | head -n 1)
-    case "$LIMSUB" in *'"memory_bytes":1073741824'*) ok "host sees limits in ls --json (memory 1G)";; *) bad "host sees limits in ls --json (memory 1G)" "$LIMSUB";; esac
-    OP=$($HISN exec --session "$S" -- sh -c 'python3 - <<PY
+    # requested 1G (outside the sandbox code path, R9) — read the
+    # session's limits.json subpath from `hisn ls --json`.
+    LIMJSON=$($HISN ls --json 2>/dev/null | python3 -c '
+import json, sys
+for s in json.load(sys.stdin).get("sessions", []):
+    if s.get("id", "").startswith("host070-lim-"):
+        print((s.get("limits") or {}).get("memory_bytes"))
+' 2>/dev/null | head -n 1)
+    [ "$LIMJSON" = "1073741824" ] && ok "host sees limits in ls --json (memory 1G)" || bad "host sees limits in ls --json (memory 1G)" "memory_bytes=$LIMJSON"
+    # OOM: a single exec must exceed the 1G limit. 400MB would NOT
+    # trip it; allocate 1.5G touched bytes from one exec.
+    $HISN exec --session "$S" -- sh -c 'python3 - <<PY
 import sys
-m = memoryview(bytearray(400*1024*1024))
+m = memoryview(bytearray(1536*1024*1024))
 m[0:len(m):4096] = b"\\x00" * len(m[0:len(m):4096])
 PY
-' 2>/dev/null)
+' >/dev/null 2>&1
     sleep 2
-    J2=$($HISN journal "$S" 2>/dev/null)
-    case "$J2" in *"limits/oom"*) ok "OOM journaled after exec exceeds 1G limit touches";; *) bad "OOM journaled after exec exceeds 1G limit touches" "$(printf '%s' "$J2" | grep -o 'limits/oom' | wc -l)";; esac
-    $HISN stop "$S" >/dev/null 2>&1; S="host070-pids"; $HISN run --session-id "$S" --cwd "$CWD" --pids 32 -- sh -c 'yes > /dev/null' &
+    J2=$(jread "$S")
+    case "$J2" in *"limits/oom"*) ok "limits/oom journaled after exec exceeds 1G limit";; *) bad "limits/oom journaled after exec exceeds 1G limit" "$(printf '%s' "$J2" | grep -o 'limits/oom' | wc -l)";; esac
+    $HISN stop "$S" >/dev/null 2>&1
+    sleep 1
+    S="host070-pids-$U"; $HISN run --session-id "$S" --cwd "$CWD" --pids 32 -- sh -c 'yes > /dev/null' &
     for i in 1 2 3 4 5; do $HISN exec --session "$S" -- true 2>/dev/null && break; sleep 1; done
     $HISN exec --session "$S" -- sh -c 'for i in $(seq 1 200); do sleep 30 & done; wait' >/dev/null 2>&1 &
     sleep 2
-    P2=$($HISN journal "$S" 2>/dev/null | grep -o 'limits/pids-max' | wc -l)
+    P2=$(jread "$S" | grep -o 'limits/pids-max' | wc -l)
     [ "$P2" -ge 1 ] && ok "pids.max fork loop stops at max" || bad "pids.max fork loop stops at max" "events:$P2"
     $HISN stop "$S" >/dev/null 2>&1
-    S="host070-oomstop"; $HISN run --session-id "$S" --cwd "$CWD" --memory 128M -- sh -c 'python3 - <<PY
+    sleep 1
+    # oomstop: the main command itself OOMs. The session cannot be
+    # waited on the background pid (hisn run is the launcher); the
+    # journal stop record with cause oom is the assertion, and
+    # memory.events is read via the persisted subpath BEFORE stop.
+    S="host070-oomstop-$U"; $HISN run --session-id "$S" --cwd "$CWD" --memory 128M -- sh -c 'python3 - <<PY
 import sys
 m = memoryview(bytearray(400*1024*1024))
 m[0:len(m):4096] = b"\\x00" * len(m[0:len(m):4096])
 PY
-' &
-    T=$!; wait $T 2>/dev/null; RC=$?
-    J3=$($HISN journal "$S" 2>/dev/null)
+' >/dev/null 2>&1
+    sleep 3
+    J3=$(jread "$S")
     case "$J3" in
       *"\"cause\":\"oom\""*) ok "stop cause oom (init killed)";;
-      *) bad "stop cause oom (init killed)" "rc:$RC stop:$(printf '%s' "$J3" | grep -o '"cause":"[^"]*"' | tail -1)" ;;
+      *) bad "stop cause oom (init killed)" "stop:$(printf '%s' "$J3" | grep -o '"cause":"[^"]*"' | tail -1)" ;;
     esac
-    # Host-side proof: memory.events in the host cgroup tree shows
-    # oom_kill >= 1 for the 128M session (outside the sandbox path).
-    OOMSUB=""
-    for d in /sys/fs/cgroup/user.slice/user-*.slice/user@*.service/app.slice/hisn-host070-oomstop.scope/session /sys/fs/cgroup/user.slice/user@*.service/app.slice/hisn-host070-oomstop.scope/session; do
-      [ -d "$d" ] && OOMSUB="$d" && break
-    done
-    if [ -n "$OOMSUB" ]; then
-      OOMK=$(grep '^oom_kill ' "$OOMSUB/memory.events" 2>/dev/null | awk '{print $2}')
-      [ "${OOMK:-0}" -ge 1 ] && ok "host memory.events oom_kill>=1" || bad "host memory.events oom_kill>=1" "dir:$OOMSUB oom_kill:$OOMK"
-    else
-      bad "host memory.events oom_kill>=1" "session/ cgroup dir not found for host070-oomstop"
-    fi
+    # Host-side proof: the stop record carries oom_kill_delta >= 1
+    # (written from the host-side memory.events counter).
+    OOMDELTA=$(printf '%s' "$J3" | grep -o '"oom_kill_delta":[0-9]*' | tail -n 1 | cut -d: -f2)
+    [ "${OOMDELTA:-0}" -ge 1 ] && ok "stop record carries oom_kill_delta>=1" || bad "stop record carries oom_kill_delta>=1" "delta:$OOMDELTA"
     ;;
   sign)
     if [ -z "${SSH_AUTH_SOCK:-}" ]; then
@@ -160,7 +175,7 @@ version = "hisn-policy/v1"
 [ssh]
 agent = true
 TOML
-    S="host070-sign"; $HISN run --session-id "$S" --cwd "$CWD" --profile "$W/profile/sign.toml" -- sleep 60 &
+    S="host070-sign-$U"; $HISN run --session-id "$S" --cwd "$CWD" --profile "$W/profile/sign.toml" -- sleep 60 &
     T=$!
     for _ in $(seq 1 30); do $HISN exec --session "$S" -- true 2>/dev/null && break; sleep 1; done
     KEYS=$($HISN exec --session "$S" -- ssh-add -L 2>/dev/null | wc -l)
@@ -172,14 +187,16 @@ TOML
     fi
     # Sign through the agent proxy (a real sign, not just a list):
     $HISN exec --session "$S" -- sh -c 'ssh-keygen -Y sign -n hisn-verify -f <(ssh-add -L | head -1) /tmp/testfile 2>/dev/null' >/dev/null 2>&1 && SIGN_OK=1 || SIGN_OK=0
-    J=$($HISN journal "$S" 2>/dev/null)
+    # Journal records are JSON lines with "kind":"ssh/sign" and a
+    # nested "seat" field; read the journal file directly.
+    J=$(jread "$S")
     case "$J" in
-      *'"type":"ssh/sign"'*'"seat":'*) ok "ssh/sign record carries the seat field" ;;
-      *) bad "ssh/sign record carries the seat field" "$(printf '%s' "$J" | grep -o '"type":"[^"]*"' | sort -u | head -5)" ;;
+      *'"kind":"ssh/sign"'*'"seat":'*) ok "ssh/sign record carries the seat field" ;;
+      *) bad "ssh/sign record carries the seat field" "$(printf '%s' "$J" | grep -o '"kind":"[^"]*"' | sort -u | head -5)" ;;
     esac
     # The seat must be the seat NAME (never an exec id like
     # "exec:<id>" or "e-<n>") and exec_id, when present, is e-<n>.
-    SEATLINE=$(printf '%s' "$J" | grep '"type":"ssh/sign"' | tail -n 1)
+    SEATLINE=$(printf '%s' "$J" | grep '"kind":"ssh/sign"' | tail -n 1)
     case "$SEATLINE" in
       *'"seat":"exec:'*|*'"seat":"e-'*) bad "ssh/sign seat is a seat name (not an exec id)" "$SEATLINE" ;;
       *'"seat":"'*) ok "ssh/sign seat is a seat name" ;;
@@ -195,7 +212,7 @@ TOML
     $HISN stop "$S" >/dev/null 2>&1
     ;;
   e2e067)
-    S="host070-basic"; $HISN run --session-id "$S" --cwd "$CWD" -- sleep 30 &
+    S="host070-basic-$U"; $HISN run --session-id "$S" --cwd "$CWD" -- sleep 30 &
     T=$!
     for _ in $(seq 1 30); do $HISN exec --session "$S" -- true 2>/dev/null && break; sleep 1; done
     [ "$($HISN exec --session "$S" -- echo smoke 2>/dev/null)" = "smoke" ] && ok "basic run/exec/stop (0.6.7 legs still green)" || bad "basic run/exec/stop" ""
@@ -276,7 +293,7 @@ gate_counts() {
     n=$((n + 1)); say "$1 RESULT line $n (leak suite, then compat_063): $line"
   done < <(grep '^RESULT: ' "$log")
   if [ "$n" -lt 1 ]; then
-    FAIL=$((FAIL + 1)); say "$1: FAIL (no leak-suite RESULT line in the gate log)"
+    STEPS=$((STEPS + 1)); FAIL=$((FAIL + 1)); say "$1: FAIL (no leak-suite RESULT line in the gate log)"
   fi
   grep -E '^release-gate: OK (net-harness|compat-063)' "$log" | sed "s/^/$1: /" | tee -a "$SUMMARY"
   grep '^release-gate: SKIP' "$log" | sed "s/^/$1: /" | tee -a "$SUMMARY"

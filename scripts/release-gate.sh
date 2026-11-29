@@ -59,6 +59,18 @@ $line"
   ok "private-details"
 }
 
+# Prune-prefix check: every `ls --prune` in tests/ and scripts/ must
+# use `--name-prefix` so the suite never removes foreign sessions.
+run_prune_prefix_check() {
+  step 0 "prune-prefix check (no bare ls --prune in tests or scripts)"
+  local bare
+  bare=$(grep -rn 'ls --prune' tests/ scripts/ 2>/dev/null | grep -v -- '--name-prefix' | grep -v '^Binary' || true)
+  if [ -n "$bare" ]; then
+    fail "prune-prefix" "bare ls --prune without --name-prefix found:$bare"
+  fi
+  ok "prune-prefix"
+}
+
 cd "$(dirname "$0")/.." || exit 1
 
 step() { printf 'release-gate: step %s: %s\n' "$1" "$2"; }
@@ -191,6 +203,7 @@ if [ -n "${HISN_TEST_ROOTFS:-}" ]; then export HISN_TEST_ROOTFS; fi
 if [ -n "${HISN_BIG_TESTS:-}" ]; then export HISN_BIG_TESTS; fi
 
 run_private_details
+run_prune_prefix_check
 
 # 0.6.2: the `force-continue` feature is test-only. A release build
 # must not contain it: verify it is not enabled by default and that the

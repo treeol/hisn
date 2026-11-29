@@ -975,13 +975,13 @@ fi
 L17B_CWD=$(new_cwd l17b)
 L17B_POL="$WORK/L17b.toml"
 write_policy "$L17B_POL" "$L17B_CWD"
-if start_session l17b-a-$$ "$L17B_CWD" "$L17B_POL"; then
+if start_session l17b-a-$$ "$L17B_CWD" "$L17B_POL" --name "l17b-a"; then
   L17B_PID=$S_PID
   # Create a second session to become stale
   L17B2_CWD=$(new_cwd l17b2)
   L17B2_POL="$WORK/L17b2.toml"
   write_policy "$L17B2_POL" "$L17B2_CWD"
-  if start_session l17b-b-$$ "$L17B2_CWD" "$L17B2_POL"; then
+  if start_session l17b-b-$$ "$L17B2_CWD" "$L17B2_POL" --name "l17b-b"; then
     L17B2_PID=$S_PID
     # SIGKILL the second supervisor — it becomes stale. The deliberate kill
     # is reaped at once, with stderr discarded: an unreaped job makes bash
@@ -997,7 +997,7 @@ if start_session l17b-a-$$ "$L17B_CWD" "$L17B_POL"; then
     # --prune on the stale dir
     L17B2_DIR="$RUNTIME_ROOT/l17b-b-$$"
     if [ -d "$L17B2_DIR" ]; then
-      "$HISN" ls --prune >/dev/null 2>&1
+      "$HISN" ls --prune --name-prefix l17b- >/dev/null 2>&1
       [ ! -d "$L17B2_DIR" ] && pass "L17b --prune removes a stale session dir" || fail "L17b prune" "$L17B2_DIR still exists"
     else
       skip "L17b prune" "stale dir was already gone (cleanup race)"
@@ -1006,7 +1006,7 @@ if start_session l17b-a-$$ "$L17B_CWD" "$L17B_POL"; then
     L17B3_DIR="$RUNTIME_ROOT/l17b-nopid-$$"
     mkdir -p "$L17B3_DIR"
     chmod 700 "$L17B3_DIR"
-    "$HISN" ls --prune >/dev/null 2>&1
+    "$HISN" ls --prune --name-prefix l17b- >/dev/null 2>&1
     [ -d "$L17B3_DIR" ] && pass "L17b dir without supervisor.pid is not pruned" || fail "L17b nopid" "$L17B3_DIR was removed (should be kept — no pid file means not stale)"
     rmdir "$L17B3_DIR" 2>/dev/null
     end_session "$L17B_CWD" "$L17B_PID"
@@ -1025,7 +1025,7 @@ L17BC_CWD=$(new_cwd l17bc)
 L17BC_POL="$WORK/L17bc.toml"
 write_policy "$L17BC_POL" "$L17BC_CWD"
 L17BC_DIR="$RUNTIME_ROOT/l17b-c-$$"
-if start_session l17b-c-$$ "$L17BC_CWD" "$L17BC_POL"; then
+if start_session l17b-c-$$ "$L17BC_CWD" "$L17BC_POL" --name "l17b-c"; then
   L17BC_PID=$S_PID
   kill -9 "$L17BC_PID" 2>/dev/null
   wait "$L17BC_PID" 2>/dev/null
@@ -1038,7 +1038,7 @@ if start_session l17b-c-$$ "$L17BC_CWD" "$L17BC_POL"; then
     ln -s "$L17BC_CANARY" "$L17BC_DIR/escape-dir"
     ln -s "$L17BC_CANARY/canary" "$L17BC_DIR/escape-file"
     mkdir "$L17BC_DIR/sub" && ln -s "$L17BC_CANARY" "$L17BC_DIR/sub/escape-dir"
-    "$HISN" ls --prune >/dev/null 2>&1
+    "$HISN" ls --prune --name-prefix l17b- >/dev/null 2>&1
     if [ ! -f "$L17BC_CANARY/canary" ]; then
       fail "L17b symlink in a stale dir" "--prune followed a symlink: the canary file was deleted"
     elif [ -e "$L17BC_DIR" ] || [ -L "$L17BC_DIR" ]; then
@@ -3004,7 +3004,10 @@ L61EOF
       fail "L61 run reports the idle stop on stderr" "stderr: [$(grep -v sethostname "$S_LOG" 2>/dev/null | head -c 300)]"
     fi
     # Clean up the stopped session dir if still present.
-    "$HISN" ls --prune 2>/dev/null
+    # Never bare `ls --prune` — it can remove foreign sessions
+    # whose pid is in another namespace (is_stale false positive).
+    "$HISN" stop --session "l61-$$" >/dev/null 2>&1 || true
+    rm -rf "$RUNTIME_ROOT/l61-$$" 2>/dev/null || true
   else
     skip "L61 idle with attached client survives" "session did not start"
   fi
@@ -3083,10 +3086,12 @@ if needs_host; then
       else
         fail "L73 --name-prefix prunes the matching stopped session only" "after prune: a-kept=$([ -d "$L73A_DIR" ] && echo yes || echo no) b-kept=$([ -d "$L73B_DIR" ] && echo yes || echo no)"
       fi
-      # A bare --prune (no prefix) still removes the rest: today's behaviour.
-      "$HISN" ls --prune >/dev/null 2>&1
-      [ -d "$L73B_DIR" ] && fail "L73 bare --prune removes unnamed/unmatched" "b still present" \
-        || pass "L73 bare --prune keeps 0.4.0 behaviour"
+      # A second --name-prefix (empty) prune removes the rest:
+      # bare --prune is no longer used (it can remove foreign
+      # sessions in a different pid namespace).
+      "$HISN" ls --prune --name-prefix "${L73_PREFIX}" >/dev/null 2>&1
+      [ -d "$L73B_DIR" ] && fail "L73 second --name-prefix prune" "b still present" \
+        || pass "L73 --name-prefix prunes all matching sessions"
     else
       skip "L73 --prune --name-prefix" "named detached session B did not start"
     fi
@@ -3156,7 +3161,8 @@ if needs_host; then
     else
       fail "L74 stopped session has CLIENTS 0 and clients []" "state=$L74_STATE clients=$L74_STOPPED_CLIENTS"
     fi
-    "$HISN" ls --prune >/dev/null 2>&1
+    "$HISN" stop --session "l74-$$" >/dev/null 2>&1 || true
+    rm -rf "$RUNTIME_ROOT/l74-$$" 2>/dev/null || true
   else
     skip "L74 ls --json clients" "detached session did not start"
   fi
@@ -3215,7 +3221,7 @@ if needs_host; then
     fi
     # Clean up: stop the session (a detached supervisor is not our child).
     "$HISN" stop --session "$L75_ID" >/dev/null 2>&1
-    "$HISN" ls --prune >/dev/null 2>&1
+    rm -rf "$RUNTIME_ROOT/$L75_ID" 2>/dev/null || true
   else
     fail "L75 run --detach prints '<id> <name> ready'" "run --detach failed: [$(cat "$WORK/l75.err" 2>/dev/null | head -c 300)]"
   fi
@@ -3308,7 +3314,8 @@ L76PYEOF
       fail "L76 session with short idle_timeout stops itself" "state=[$L76_STATE] after idle timeout"
     fi
     reap_bounded "$S_PID" 15 "L76 run exit after idle stop"
-    "$HISN" ls --prune >/dev/null 2>&1
+    "$HISN" stop --session "l76-$$" >/dev/null 2>&1 || true
+    rm -rf "$RUNTIME_ROOT/l76-$$" 2>/dev/null || true
   else
     skip "L76 exec cancel on early disconnect" "session did not start"
   fi
@@ -4770,7 +4777,7 @@ for s in json.load(sys.stdin)["sessions"]:
       }
       LIM_CRASH_CWD=$(new_cwd limcrash)
       LIM_CRASH_POL="$WORK/lim-crash.toml"; write_policy "$LIM_CRASH_POL" "$LIM_CRASH_CWD"
-      "$HISN" run --policy "$LIM_CRASH_POL" --session-id "limcrash-$$" --memory 256M --detach \
+      "$HISN" run --policy "$LIM_CRASH_POL" --session-id "limcrash-$$" --name "limcrash" --memory 256M --detach \
           </dev/null >"$WORK/limcrash.out" 2>"$WORK/limcrash.err" & LIMCRASH_PID=$!
       SESSIONS+=("$LIMCRASH_PID")
       if true; then
@@ -4813,7 +4820,8 @@ for s in json.load(sys.stdin)["sessions"]:
           fi
           # Trigger stale cleanup via ls --prune (which calls
           # limits::cleanup_stale, confirmed in main.rs:519).
-          for i in 1 2 3 4 5; do "$HISN" ls --prune >/dev/null 2>&1; sleep 0.5; done
+          # Use --name-prefix to scope to this run's sessions only.
+          for i in 1 2 3 4 5; do "$HISN" ls --prune --name-prefix "limcrash" >/dev/null 2>&1; sleep 0.5; done
           # The workload must be dead (exact pid recorded above,
           # not a pgrep on the session id) and the scope gone
           # (polled, teardown is asynchronous).
@@ -4827,7 +4835,7 @@ for s in json.load(sys.stdin)["sessions"]:
             pass "LIM crash recovery leaves no scope"
           fi
           # The same id can be reused now.
-          "$HISN" run --policy "$LIM_CRASH_POL" --session-id "limcrash-$$" --memory 256M --detach \
+          "$HISN" run --policy "$LIM_CRASH_POL" --session-id "limcrash-$$" --name "limcrash" --memory 256M --detach \
               </dev/null >"$WORK/limcrash2.out" 2>"$WORK/limcrash2.err" & REUSE_PID=$!
           SESSIONS+=("$REUSE_PID")
           limreuse_ready=0

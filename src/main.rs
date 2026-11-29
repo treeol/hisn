@@ -516,7 +516,13 @@ fn ls(
     let roots = session::runtime_roots(std::env::var("XDG_RUNTIME_DIR").ok().as_deref(), uid);
     // 0.7.0 (plan §3, F9): stale-scope cleanup runs from the
     // same sites as stale session-dir cleanup. Best-effort.
-    hisn::limits::cleanup_stale(&roots, uid);
+    // Only from --prune/--purge and Kill, never from a bare
+    // listing — `ls --json` must not call systemctl (it can
+    // block on a hung user manager and adds latency to
+    // every poll).
+    if prune || purge {
+        hisn::limits::cleanup_stale(&roots, uid);
+    }
     match session_id {
         Some(id) => {
             let r = client_request_with_seat(id, json!({"op":"list"}), seat_token_file)?;

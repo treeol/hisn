@@ -389,6 +389,33 @@ if [ "$LS_START_RC" -ne 0 ]; then
 fi
 say "binary under test: $HISN commit $COMMIT version $("$HISN" --version 2>&1 | head -n 1)"
 
+# Foreign-session canary: start a session with a name that does NOT
+# carry the run's prefix, using the built binary. It must survive
+# every step of this script (no prune or cleanup may remove it). The
+# session runs sleep for the script's lifetime; it is stopped at the
+# end. FAIL if it was removed or is unresponsive.
+CANARY_ID="canary-$(date +%s)-$$"
+CANARY_CWD="$TMP/canary"
+mkdir -p "$CANARY_CWD"
+if "$HISN" run --session-id "$CANARY_ID" --cwd "$CANARY_CWD" -- sleep 3600 </dev/null >"$LOGDIR/canary.log" 2>&1 & then
+  CANARY_PID=$!
+  for _ in $(seq 1 30); do
+    "$HISN" exec --session "$CANARY_ID" -- true 2>/dev/null && break
+    sleep 1
+  done
+  if "$HISN" exec --session "$CANARY_ID" -- true 2>/dev/null; then
+    say "canary: started $CANARY_ID (alive)"
+  else
+    say "FAIL: canary $CANARY_ID did not become ready"
+    FAIL=$((FAIL + 1))
+    CANARY_PID=""
+  fi
+else
+  say "FAIL: canary $CANARY_ID failed to start"
+  FAIL=$((FAIL + 1))
+  CANARY_PID=""
+fi
+
 # v0.6.7 comparison binary: worktree of the tag, own target dir.
 # The target dir is removed first so a stale binary cannot satisfy
 # the check; pipefail (set at the top) makes a build failure fail.
@@ -545,6 +572,23 @@ else
     FAIL=$((FAIL + 1)); say "step end-state: FAIL (left: $LEFT2; removed: [$(printf '%s' "$REMOVED" | tr '\n' ' ')])"
   fi
 fi
+
+# Canary check: the foreign-session canary must still be alive and
+# responsive. If any step pruned or killed it, this fails.
+STEPS=$((STEPS + 1))
+if [ -z "${CANARY_PID:-}" ]; then
+  FAIL=$((FAIL + 1)); say "step canary: FAIL (canary was not started)"
+elif "$HISN" exec --session "$CANARY_ID" -- true 2>/dev/null; then
+  PASS=$((PASS + 1)); say "step canary: PASS (canary $CANARY_ID still alive and responsive)"
+else
+  FAIL=$((FAIL + 1)); say "step canary: FAIL (canary $CANARY_ID was removed or is unresponsive)"
+fi
+# Stop the canary session.
+if [ -n "${CANARY_PID:-}" ]; then
+  "$HISN" stop --session "$CANARY_ID" >/dev/null 2>&1 || true
+  rm -rf "$RUNTIME_ROOT/$CANARY_ID" 2>/dev/null || true
+fi
+
 say "log=$LOGDIR"
 # R7: the summary is computed from the recorded per-step results;
 # the script fails itself if the counts do not add up to the number

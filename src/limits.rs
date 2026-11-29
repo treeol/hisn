@@ -373,12 +373,26 @@ pub fn cleanup_stale(roots: &[PathBuf], uid: u32) {
     let Some(systemctl) = find_systemd_tool("systemctl") else {
         return;
     };
-    let out = match std::process::Command::new(&systemctl)
-        .args(["--user", "list-units", "hisn-*.scope", "--no-legend"])
-        .output()
-    {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
-        _ => return,
+    // Timeout every systemctl call: a hung user manager must not
+    // block ls --prune (and never ls --json, which no longer
+    // calls this). 5 s, then skip with a logged reason.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let systemctl_clone = systemctl.clone();
+    let _thread = std::thread::spawn(move || {
+        let out = std::process::Command::new(&systemctl_clone)
+            .args(["--user", "list-units", "hisn-*.scope", "--no-legend"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .output();
+        let _ = tx.send(out);
+    });
+    let out = match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        Ok(Ok(o)) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
+        _ => {
+            tracing::info!("cleanup_stale: systemctl list-units timed out or failed; skipped");
+            return;
+        }
     };
     let self_exe: Option<PathBuf> = std::env::current_exe().ok();
     for (unit, _ts) in parse_hisn_units(&out) {
@@ -480,11 +494,27 @@ pub fn cleanup_stale(roots: &[PathBuf], uid: u32) {
             continue;
         }
         tracing::info!("stale limits scope {unit}: stopping");
-        let _ = std::process::Command::new(&systemctl)
-            .args(["--user", "stop", &unit])
-            .output();
+        // Timeout the stop call: a hung user manager must not
+        // block cleanup indefinitely.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let systemctl_clone = systemctl.clone();
+        let unit_clone = unit.clone();
+        let _thread = std::thread::spawn(move || {
+            let _ = tx.send(
+                std::process::Command::new(&systemctl_clone)
+                    .args(["--user", "stop", &unit_clone])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .output(),
+            );
+        });
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
         let _ = std::process::Command::new(&systemctl)
             .args(["--user", "reset-failed", &unit])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .output();
         // Leftover session/supervisor dirs: rmdir when empty.
         let _ = std::fs::remove_dir(scope_dir.join("session"));
@@ -517,32 +547,57 @@ pub fn scope_staleness(unit_active: bool, sup_empty: bool, no_live_dir: bool) ->
 }
 
 fn is_unit_active(systemctl: &Path, unit: &str) -> bool {
-    match std::process::Command::new(systemctl)
-        .args(["--user", "is-active", unit])
-        .output()
-    {
-        Ok(o) => o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "active",
-        Err(_) => false,
+    // Timeout: a hung user manager must not block cleanup.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let systemctl_clone = systemctl.to_path_buf();
+    let unit_clone = unit.to_string();
+    let _thread = std::thread::spawn(move || {
+        let _ = tx.send(
+            std::process::Command::new(&systemctl_clone)
+                .args(["--user", "is-active", &unit_clone])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .output(),
+        );
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        Ok(Ok(o)) => o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "active",
+        _ => false, // timeout or error → assume not active (safe: skip, never stop)
     }
 }
 
 /// Age check via `ActiveEnterTimestampMonotonic` (seconds since
 /// boot, timezone-free) against `CLOCK_MONOTONIC`.
 fn unit_older_than_monotonic(systemctl: &Path, unit: &str, grace_secs: u64) -> bool {
-    let out = std::process::Command::new(systemctl)
-        .args([
-            "--user",
-            "show",
-            unit,
-            "-p",
-            "ActiveEnterTimestampMonotonic",
-        ])
-        .output();
-    let Ok(o) = out else { return false };
-    if !o.status.success() {
+    // Timeout: a hung user manager must not block cleanup.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let systemctl_clone = systemctl.to_path_buf();
+    let unit_clone = unit.to_string();
+    let _thread = std::thread::spawn(move || {
+        let _ = tx.send(
+            std::process::Command::new(&systemctl_clone)
+                .args([
+                    "--user",
+                    "show",
+                    &unit_clone,
+                    "-p",
+                    "ActiveEnterTimestampMonotonic",
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .output(),
+        );
+    });
+    let out = match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        Ok(Ok(o)) => o,
+        _ => return false,
+    };
+    if !out.status.success() {
         return false;
     }
-    let body = String::from_utf8_lossy(&o.stdout);
+    let body = String::from_utf8_lossy(&out.stdout);
     let Some((_, v)) = body.split_once('=') else {
         return false;
     };

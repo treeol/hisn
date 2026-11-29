@@ -5074,10 +5074,17 @@ if [ -f "$MANIFEST" ]; then
         # normalize them out before matching. The colon-form branch
         # matches "LIM: …" against the full line (a "LIM " prefix
         # cannot match "LIM: …"), and the text branch matches
-        # "<id>: <text>" where the id carries the colon.
+        # the id carries the colon. Emitted names differ by suite:
+        # run.sh emits "LIM: <text>" (colon) and net_cases.sh DX
+        # emits "DX12 <text>" (space). Try the full "<id>: <text>"
+        # form, then the "<id>: <text>" with colon, then the
+        # space-form "<id> <text>" (git's pre-existing match).
         NORM_LOG=$(printf '%s\n' "$OUTPUT_LOG" | sed 's/^\(PASS\|FAIL\|SKIP\|WEAK\)  /\1 /')
+        want_sp="${id/:/ }"
         printf '%s\n' "$NORM_LOG" | grep -qF -- "$id " ||
           printf '%s\n' "$NORM_LOG" | grep -F -- "$want_id:" | grep -qF -- "$want_txt" ||
+          printf '%s\n' "$NORM_LOG" | grep -qF -- "$want_sp " ||
+          printf '%s\n' "$NORM_LOG" | grep -F -- "$want_id " | grep -qF -- "$want_txt" ||
           { fail "manifest $id" "no $want_id line containing [$want_txt] (check silently dropped?)"; }
         ;;
       *)

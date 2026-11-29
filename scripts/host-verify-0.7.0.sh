@@ -49,7 +49,7 @@ __limits | __sign | __e2e067)
   MODE=${1#__}
   W=$2
   RUN="$W/run"; STATE="$W/state"; CWD="$W/cwd"
-  mkdir -p "$RUN" "$STATE" "$CWD"; chmod 700 "$RUN" "$W"
+  mkdir -p "$RUN/hisn" "$STATE" "$CWD"; chmod 700 "$RUN" "$W"
   export XDG_RUNTIME_DIR="$RUN" XDG_STATE_HOME="$STATE" XDG_CACHE_HOME="$W/cache"
   trap 'for s in $($HISN ls </dev/null 2>/dev/null | awk "NR>1 && \$1~/^host070-/{print \$1}"); do $HISN stop "$s" >/dev/null 2>&1; done' TERM INT HUP EXIT
   P=0; F=0

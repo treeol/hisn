@@ -132,13 +132,16 @@ PY
     case "$J2" in *"limits/oom"*) ok "limits/oom journaled after exec exceeds 1G limit";; *) bad "limits/oom journaled after exec exceeds 1G limit" "$(printf '%s' "$J2" | grep -o 'limits/oom' | wc -l)";; esac
     $HISN stop "$S" >/dev/null 2>&1
     sleep 1
-    S="host070-pids-$U"; $HISN run --session-id "$S" --cwd "$CWD" --pids 32 -- sh -c 'yes > /dev/null' &
+    S="host070-pids-$U"; $HISN run --session-id "$S" --cwd "$CWD" --pids 32 -- sleep 60 &
     for i in 1 2 3 4 5; do $HISN exec --session "$S" -- true 2>/dev/null && break; sleep 1; done
-    $HISN exec --session "$S" -- sh -c 'for i in $(seq 1 200); do sleep 30 & done; wait' >/dev/null 2>&1 &
-    sleep 2
+    # 200 short-lived background forks: they hit pids.max, the
+    # kernel refuses further forks, and every child exits within
+    # 2s on its own — no lingering fork bomb to stop.
+    $HISN exec --session "$S" -- sh -c 'for i in $(seq 1 200); do sleep 2 & done; wait' >/dev/null 2>&1
+    sleep 1
     P2=$(jread "$S" | grep -o 'limits/pids-max' | wc -l)
     [ "$P2" -ge 1 ] && ok "pids.max fork loop stops at max" || bad "pids.max fork loop stops at max" "events:$P2"
-    $HISN stop "$S" >/dev/null 2>&1
+    timeout 20 $HISN stop "$S" >/dev/null 2>&1 || $HISN kill --session "$S" >/dev/null 2>&1 || true
     sleep 1
     # oomstop: the main command itself OOMs. The session cannot be
     # waited on the background pid (hisn run is the launcher); the

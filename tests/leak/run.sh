@@ -4666,12 +4666,20 @@ for s in json.load(sys.stdin)["sessions"]:
         *"E_LIMITS_UNAVAILABLE"*125*) pass "LIM fail-closed without systemd-run: exit 125 E_LIMITS_UNAVAILABLE" ;;
         *) fail "LIM fail-closed without systemd-run" "rc=$LIM_FC_RC out=[$(printf '%s' "$LIM_FC_OUT" | head -c 200)]" ;;
       esac
-      # Stop: no hisn scope is left behind.
+      # Stop: no hisn scope is left behind. The scope only ends
+      # when its cgroup empties (teardown is asynchronous), so
+      # poll for up to 10 s rather than a fixed 1 s sleep.
       "$HISN" kill --session "limsvc-$$" </dev/null >/dev/null 2>&1
       "$HISN" kill --session "limnone-$$" </dev/null >/dev/null 2>&1
       "$HISN" kill --session "lim-$$" </dev/null >/dev/null 2>&1
-      sleep 1
-      if systemctl --user list-units "hisn-lim-*.scope" "hisn-limsvc-*.scope" "hisn-limnone-*.scope" --no-legend 2>/dev/null | grep -q scope; then
+      lim_scope_gone=0
+      for i in $(seq 1 100); do
+        if ! systemctl --user list-units "hisn-lim-*.scope" "hisn-limsvc-*.scope" "hisn-limnone-*.scope" --no-legend 2>/dev/null | grep -q scope; then
+          lim_scope_gone=1; break
+        fi
+        sleep 0.1
+      done
+      if [ "$lim_scope_gone" != 1 ]; then
         fail "LIM stop leaves no hisn scope" "$(systemctl --user list-units 'hisn-lim*.scope' --no-legend 2>/dev/null | head -c 200)"
       else
         pass "LIM stop leaves no hisn scope"

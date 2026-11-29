@@ -188,7 +188,8 @@ PY
     (ssh-agent -s -a "$AGENT_DIR/agent.sock" -D >"$AGENT_DIR/env" 2>&1 &)
     for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$AGENT_DIR/env" ] && [ -S "$AGENT_DIR/agent.sock" ] && break; sleep 0.3; done
     [ -S "$AGENT_DIR/agent.sock" ] || { echo "INFO  ssh-agent failed to create its socket; sign leg skips"; echo "E2E: pass=$P fail=$F skip=1"; exit 0; }
-    eval "$(cat "$AGENT_DIR/env")"
+    AGENT_PID=$(sed -n 's/^Agent pid \([0-9]*\)$/\1/p' "$AGENT_DIR/env" | head -n 1)
+    SSH_AUTH_SOCK="$AGENT_DIR/agent.sock"; export SSH_AUTH_SOCK SSH_AGENT_PID="$AGENT_PID"
     AGENT_PID="$SSH_AGENT_PID"
     ssh-add "$AGENT_DIR/key" >/dev/null 2>&1
     # Positive control: the host agent must list exactly our key.

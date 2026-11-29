@@ -515,14 +515,10 @@ fn ls(
     let uid = rustix::process::getuid().as_raw();
     let roots = session::runtime_roots(std::env::var("XDG_RUNTIME_DIR").ok().as_deref(), uid);
     // 0.7.0 (plan §3, F9): stale-scope cleanup runs from the
-    // same sites as stale session-dir cleanup. Best-effort.
-    // Only from --prune/--purge and Kill, never from a bare
-    // listing — `ls --json` must not call systemctl (it can
-    // block on a hung user manager and adds latency to
-    // every poll).
-    if prune || purge {
-        hisn::limits::cleanup_stale(&roots, uid);
-    }
+    // same sites as stale session-dir cleanup. Best-effort,
+    // timeout-bounded (5 s) so a hung user manager cannot
+    // block the listing.
+    hisn::limits::cleanup_stale(&roots, uid);
     match session_id {
         Some(id) => {
             let r = client_request_with_seat(id, json!({"op":"list"}), seat_token_file)?;

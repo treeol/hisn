@@ -1480,7 +1480,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn scope_staleness_truth_table() {
         // (unit_active, sup_empty, no_live_dir) -> stale
         assert!(!scope_staleness(false, false, true)); // supervisor alive in cgroup

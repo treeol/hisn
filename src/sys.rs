@@ -442,10 +442,7 @@ pub fn descendants_of(root: i32) -> io::Result<Vec<i32>> {
             // ("No such process") happen for racing exits.
             Err(err)
                 if err.kind() == io::ErrorKind::NotFound
-                    || err.raw_os_error() == Some(libc::ESRCH) =>
-            {
-                ()
-            }
+                    || err.raw_os_error() == Some(libc::ESRCH) => {}
             Err(err) => return Err(err),
         }
     }

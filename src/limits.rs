@@ -460,7 +460,9 @@ pub fn cleanup_stale(roots: &[PathBuf], uid: u32) {
         let procs_body = match std::fs::read_to_string(sup.join("cgroup.procs")) {
             Ok(b) => b,
             Err(e) => {
-                tracing::info!("stale limits scope {unit}: cannot read supervisor cgroup.procs ({e}), skipped");
+                tracing::info!(
+                    "stale limits scope {unit}: cannot read supervisor cgroup.procs ({e}), skipped"
+                );
                 continue;
             }
         };

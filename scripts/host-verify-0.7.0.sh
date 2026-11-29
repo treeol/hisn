@@ -165,10 +165,31 @@ PY
     [ "${OOMDELTA:-0}" -ge 1 ] && ok "stop record carries oom_kill_delta>=1" || bad "stop record carries oom_kill_delta>=1" "delta:$OOMDELTA"
     ;;
   sign)
-    if [ -z "${SSH_AUTH_SOCK:-}" ]; then
-      echo "INFO  ssh-agent unavailable on this host (SSH_AUTH_SOCK unset); sign leg skips"
-      echo "E2E: pass=$P fail=$F skip=1"
-      exit 0
+    # The leg starts its own throwaway ssh-agent with a throwaway
+    # ed25519 key, so it never depends on a caller agent. SKIP
+    # only for a named missing tool, checked before the leg
+    # starts (R1): ssh-agent or ssh-keygen.
+    for tool in ssh-agent ssh-keygen ssh-add; do
+      command -v "$tool" >/dev/null 2>&1 || { echo "INFO  $tool is not installed; sign leg skips"; echo "E2E: pass=$P fail=$F skip=1"; exit 0; }
+    done
+    AGENT_DIR="$W/agent"; mkdir -p "$AGENT_DIR"
+    cp /bin/true "$AGENT_DIR/.keep" 2>/dev/null || true
+    # Start the throwaway agent and a throwaway key; both are
+    # removed on exit (the key dir and the agent process).
+    sign_cleanup() {
+      [ -n "${AGENT_PID:-}" ] && kill "$AGENT_PID" 2>/dev/null
+      rm -rf "$AGENT_DIR" 2>/dev/null
+    }
+    trap 'sign_cleanup; for s in $($HISN ls </dev/null 2>/dev/null | awk "NR>1 && \$1~/^host070-/{print \$1}"); do $HISN stop "$s" >/dev/null 2>&1; done' TERM INT HUP EXIT
+    ssh-keygen -t ed25519 -f "$AGENT_DIR/key" -N "" -q 2>/dev/null || { echo "INFO  ssh-keygen failed to create a key; sign leg skips"; echo "E2E: pass=$P fail=$F skip=1"; exit 0; }
+    eval "$(ssh-agent -s -a "$AGENT_DIR/agent.sock" -D >/dev/null 2>&1)" || { echo "INFO  ssh-agent failed to start; sign leg skips"; echo "E2E: pass=$P fail=$F skip=1"; exit 0; }
+    AGENT_PID="$SSH_AGENT_PID"
+    ssh-add "$AGENT_DIR/key" >/dev/null 2>&1
+    # Positive control: the host agent must list exactly our key.
+    HOST_KEYS=$(ssh-add -L 2>/dev/null | wc -l)
+    if [ "$HOST_KEYS" -ne 1 ]; then
+      echo "INFO  throwaway agent did not list the key (host control failed)"
+      sign_cleanup; echo "E2E: pass=$P fail=$F skip=1"; exit 0
     fi
     mkdir -p "$W/profile"
     cat > "$W/profile/sign.toml" <<'TOML'
@@ -178,18 +199,22 @@ version = "hisn-policy/v1"
 [ssh]
 agent = true
 TOML
-    S="host070-sign-$U"; $HISN run --session-id "$S" --cwd "$CWD" --profile "$W/profile/sign.toml" -- sleep 60 &
+    S="host070-sign-$U"; $HISN run --session-id "$S" --cwd "$CWD" --profile "$W/profile/sign.toml" --ssh-agent-socket "$AGENT_DIR/agent.sock" -- sleep 60 &
     T=$!
     for _ in $(seq 1 30); do $HISN exec --session "$S" -- true 2>/dev/null && break; sleep 1; done
+    # The exec path must work at all before the sign is judged.
     KEYS=$($HISN exec --session "$S" -- ssh-add -L 2>/dev/null | wc -l)
-    if [ "$KEYS" -eq 0 ]; then
-      echo "INFO  agent has no keys enrolled; sign leg skips"
-      $HISN stop "$S" >/dev/null 2>&1
-      echo "E2E: pass=$P fail=$F skip=1"
-      exit 0
+    if [ "$KEYS" -ne 1 ]; then
+      bad "session lists the throwaway key through the proxy" "keys=$KEYS"
+    else
+      ok "session lists the throwaway key through the proxy"
     fi
-    # Sign through the agent proxy (a real sign, not just a list):
-    $HISN exec --session "$S" -- sh -c 'ssh-keygen -Y sign -n hisn-verify -f <(ssh-add -L | head -1) /tmp/testfile 2>/dev/null' >/dev/null 2>&1 && SIGN_OK=1 || SIGN_OK=0
+    # Sign through the agent proxy (a real sign, not just a list).
+    # The message file is created in the session cwd (which is
+    # the sandbox cwd), and ssh-keygen runs under bash so the
+    # process substitution works portably.
+    printf 'sign-me-hisn-verify' > "$CWD/msg"
+    $HISN exec --session "$S" -- bash -c 'ssh-keygen -Y sign -n hisn-verify -f <(ssh-add -L | head -1) "$1" 2>/dev/null' _ "$CWD/msg" >/dev/null 2>&1 && SIGN_OK=1 || SIGN_OK=0
     # Journal records are JSON lines with "kind":"ssh/sign" and a
     # nested "seat" field; read the journal file directly.
     J=$(jread "$S")
@@ -200,18 +225,24 @@ TOML
     # The seat must be the seat NAME (never an exec id like
     # "exec:<id>" or "e-<n>") and exec_id, when present, is e-<n>.
     SEATLINE=$(printf '%s' "$J" | grep '"kind":"ssh/sign"' | tail -n 1)
+    # The sign came from a foreground `hisn exec`, so attribution
+    # must name that exec: seat is the exec's seat name (never an
+    # exec id like "exec:<id>" or "e-<n>") and exec_id is e-<n>.
+    # A null seat/exec_id on this path is a FAIL, not a pass.
     case "$SEATLINE" in
       *'"seat":"exec:'*|*'"seat":"e-'*) bad "ssh/sign seat is a seat name (not an exec id)" "$SEATLINE" ;;
+      *'"seat":null'*) bad "ssh/sign seat is a seat name (exec attribution must not be null)" "$SEATLINE" ;;
       *'"seat":"'*) ok "ssh/sign seat is a seat name" ;;
-      *'"seat":null'*) ok "ssh/sign seat null (unattributed path)" ;;
       *) bad "ssh/sign seat value" "$SEATLINE" ;;
     esac
     case "$SEATLINE" in
-      *'"exec_id":"e-'*|*'"exec_id":null'*) ok "ssh/sign exec_id is e-<n> or null" ;;
+      *'"exec_id":"e-'*) ok "ssh/sign exec_id is e-<n>" ;;
+      *'"exec_id":null'*) bad "ssh/sign exec_id must be e-<n> for exec attribution" "$SEATLINE" ;;
       *) bad "ssh/sign exec_id field" "$SEATLINE" ;;
     esac
     [ "$SIGN_OK" = 1 ] && ok "signing-session signs via proxy" || bad "signing-session signs via proxy" "ssh-keygen -Y sign failed"
     $HISN stop "$S" >/dev/null 2>&1
+    sign_cleanup
     ;;
   e2e067)
     S="host070-basic-$U"; $HISN run --session-id "$S" --cwd "$CWD" -- sleep 30 &

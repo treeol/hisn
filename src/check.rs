@@ -706,6 +706,12 @@ pub fn capabilities() -> serde_json::Value {
         // 0.6.7: journal --wait and the caller-provided agent socket.
         Capability::yes("journal-wait"),
         Capability::yes("caller-agent-socket"),
+        // 0.7.0: session limits (cgroup v2). A static binary fact,
+        // like `ssh-agent`/`services` — the code path exists in
+        // this binary; an older running supervisor may still
+        // refuse it (documented in EXTERNAL-CALLERS.md). Never a
+        // host probe: `hisn check` does not probe systemd-run.
+        Capability::yes("session-limits"),
     ];
     serde_json::json!({
         "schema": "hisn-capabilities/v1",
@@ -789,9 +795,10 @@ mod tests {
 
     #[test]
     fn capabilities_pin_feature_names_and_shape() {
-        // The 11 original feature names plus the two 0.6.7 names are
-        // public API: renaming one fails this test. The original 11 stay
-        // first, in order.
+        // The 11 original feature names, plus the two 0.6.7 names
+        // and the 0.7.0 name, are public API: renaming or reordering
+        // one fails this test. The original 11 stay first, in order;
+        // the 0.7.0 `session-limits` is appended as #14.
         let v = capabilities();
         assert_eq!(v["schema"], "hisn-capabilities/v1");
         assert_eq!(
@@ -825,6 +832,7 @@ mod tests {
                 "services",
                 "journal-wait",
                 "caller-agent-socket",
+                "session-limits",
             ]
         );
         // every feature has available: bool; when false a reason is present

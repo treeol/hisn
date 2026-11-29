@@ -252,17 +252,33 @@ hisn profile validate --json ./hisn.toml
   test: the 11 originals `detached-exec`, `journal-cursor`, `journal-unreadable`,
   `exec-stdin`, `seat-credential-stdin`, `network-none`, `network-host`,
   `network-open`, `rootfs`, `ssh-agent`, `services`, plus 0.6.7's
-  `journal-wait` and `caller-agent-socket` (appended after, order of the
-  original 11 unchanged). When `available` is false, `reason`
-  carries the detail from the same check `hisn check` runs (for example open
-  mode on a kernel without the needed Landlock ABI). Features derived from
-  the binary itself (`detached-exec`, `journal-*`, `exec-stdin`,
-  `seat-credential-stdin`, `ssh-agent`, `services`,
-  `caller-agent-socket`) report `available: true`:
+  `journal-wait` and `caller-agent-socket` and 0.7.0's `session-limits`
+  (each appended after, order of the original 11 unchanged). When `available`
+  is false, `reason` carries the detail from the same check `hisn check`
+  runs (for example open mode on a kernel without the needed Landlock ABI).
+  Features derived from the binary itself (`detached-exec`, `journal-*`,
+  `exec-stdin`, `seat-credential-stdin`, `ssh-agent`, `services`,
+  `caller-agent-socket`, `session-limits`) report `available: true`:
   the code paths exist in this binary, but an older running supervisor may
   still refuse them (for example `detached-exec` needs protocol revision 4).
+  `session-limits` is "implemented" in this binary, not "usable" here:
+  `hisn check` never probes `systemd-run` (no side effects); a limits
+  session start is the probe, failing with exit 125 `E_LIMITS_UNAVAILABLE`
+  when the host cannot provide systemd-run / cgroup v2 delegation.
   `protocol_revision` is what the supervisor speaks; `declared_protocol_version`
   is what existing commands declare (3, unchanged since 0.6.3).
+
+## Session limits and detached-session linger (0.7.0)
+
+`[limits]` in a profile (or `--memory/--cpus/--pids` on the command line)
+puts the session under cgroup v2 limits inside a transient systemd user
+scope ("Mechanism S", ADR 0024). Fail-closed: a limits session that
+cannot be set up exits 125 `E_LIMITS_UNAVAILABLE` and leaves no session
+directory. Detached limits sessions are transient units: **they do not
+survive logout unless linger is enabled** (`loginctl enable-linger
+$USER`); if linger is off, hisn prints a warning (not a failure) at
+limits-session start. Foreground limits sessions are unaffected. A
+session with no limits runs exactly as in 0.6.7.
 - `profile validate --json` (0.6.7) reports **all** post-parse errors in
   deterministic, dedup'd order (version, policy, every surface table,
   resolve/plan); a TOML parse failure stops with exactly one error. The

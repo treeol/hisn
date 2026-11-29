@@ -7,6 +7,25 @@ All notable changes to hisn are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-11-29
+
+Session limits (cgroup v2) — optional per-session resource limits
+inside a transient systemd user scope ("Mechanism S"; ADR 0024,
+docs/plans/0.7.0-limits.md). `[limits]` (profile) or
+`--memory/--cpus/--pids` (command line). Fail-closed with exit 125
+`E_LIMITS_UNAVAILABLE` when the host cannot provide the scope;
+detached limits sessions need linger to survive logout (warned at
+start). Execs, detached execs and in-sandbox services see exactly
+`0::/` in `/proc/self/cgroup` when limits are on. New journal records
+`limits/applied`, `limits/oom` (attributed to the single live workload
+tree when unambiguous), `limits/pids-max`; stop records `cause: "oom"`
+when init is the OOM victim. ssh-agent signing attribution is pinned
+by `SO_PEERPIDFD` (kernel ≥ 6.5), validated after the `/proc` walk;
+zombies count as dead. `hisn capabilities --json` appends
+`session-limits` as feature #14 (static binary fact, never a probe).
+GPU passthrough is not in this release. The control wire is unchanged
+(`PROTOCOL_REVISION` 4, `tests/leak/compat_063.sh` passes).
+
 ## [0.6.7] - 2026-11-26
 
 0.6.6 was not released; 0.6.7 follows 0.6.5.

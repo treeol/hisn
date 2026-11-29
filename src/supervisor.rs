@@ -385,6 +385,16 @@ pub struct Shared {
     /// reported its placement path (used to append a single
     /// truthful correction to `limits/applied`).
     spawn_path_seen: std::sync::atomic::AtomicBool,
+    /// 0.7.0 Block 3 (plan §4): execs that left the exec table
+    /// in the last few seconds, `(instant, "e-<n>")`. The OOM
+    /// victim is removed from the table when its exit is
+    /// processed — tens of ms after the kernel's kill, i.e.
+    /// *before* the 100 ms watcher's next tick often sees the
+    /// `oom_kill` increase. Counting only the table would call
+    /// the single-tree victim "unattributed" (exactly the case
+    /// the §4 rule exists to blame). Entries older than 5 s are
+    /// dropped; the buffer is capped at 64 entries.
+    recent_exits: Mutex<Vec<(std::time::Instant, String)>>,
 }
 
 impl Shared {
@@ -961,10 +971,15 @@ impl Shared {
     /// 0.7.0 Block 3 (plan §4): the live workload-tree names in
     /// `session/` for OOM attribution: `"main"` when the main
     /// command exists (not a `--detach` session), one entry per
-    /// running service (the `Shared.services` map), and
-    /// `"e-<n>"` per live exec in the exec table. Order is
-    /// main → services (sorted by name, deterministic) → execs
-    /// (by exec_id). A tree whose entry is gone is not counted.
+    /// running service (the `Shared.services` map), `"e-<n>"` per
+    /// live exec in the exec table, PLUS execs that left the
+    /// table in the last 5 s (`recent_exits`): an OOM victim is
+    /// removed from the table when its exit is processed, tens
+    /// of ms after the kernel's kill and usually before the
+    /// 100 ms watcher sees the `oom_kill` increase — the victim
+    /// must still be counted as the only tree alive at the event.
+    /// Order: main → services (sorted) → execs (by id) →
+    /// recent exits (most recent first, deduplicated).
     pub fn live_workload_trees(&self, has_main_command: bool) -> Vec<String> {
         let mut trees: Vec<String> = Vec::new();
         if has_main_command {
@@ -982,7 +997,32 @@ impl Shared {
             ids.sort_unstable();
             trees.extend(ids.iter().map(|id| format!("e-{id}")));
         }
+        {
+            let mut recent = self.recent_exits.lock().expect("recent_exits");
+            let now = std::time::Instant::now();
+            let cutoff = now - std::time::Duration::from_secs(5);
+            recent.retain(|(t, _)| *t >= cutoff);
+            // Most recent first.
+            for (_, name) in recent.iter().rev() {
+                if !trees.contains(name) {
+                    trees.push(name.clone());
+                }
+            }
+        }
         trees
+    }
+
+    /// Record that exec `exec_id` just left the exec table
+    /// (0.7.0 Block 3, `recent_exits`). Overlaps the watcher
+    /// attribution window (5 s). Bounded: oldest entries are
+    /// evicted past 64.
+    pub fn note_exec_exit(&self, exec_id: u64) {
+        let mut r = self.recent_exits.lock().expect("recent_exits");
+        r.push((std::time::Instant::now(), format!("e-{exec_id}")));
+        if r.len() > 64 {
+            let excess = r.len() - 64;
+            r.drain(..excess);
+        }
     }
 
     /// 0.4.1 step 7: the idle predicate input, read under `lease_lock` so an
@@ -1877,6 +1917,7 @@ impl Shared {
         };
         let duration_ms = drive_started.elapsed().as_millis();
         self.exec_table.lock().expect("exec_table").remove(exec_id);
+        self.note_exec_exit(exec_id);
         // 0.6.1: the pid→seat entry lives with the exec; children of
         // the program share the pid namespace but are not the exec
         // itself, so the entry is removed with the exec.
@@ -2040,6 +2081,7 @@ impl Shared {
             // The closure (and with it the status socket) is dropped: the
             // monitor kills the program group. Undo the registration.
             self.exec_table.lock().expect("exec_table").remove(exec_id);
+            self.note_exec_exit(exec_id);
             self.exec_seats.lock().expect("exec_seats").remove(&pid);
             self.detached.remove(exec_id);
             return err(control::E_INTERNAL, format!("waiter thread: {e}"));
@@ -5411,8 +5453,18 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
     // known, so the delta vs the last tick is the kill's own
     // contribution (the watcher may not have ticked yet).
     let cause = if let Some(cg) = &session_cgroup_fd {
-        let init_oom_killed =
-            matches!(relay.detail, Some(init::StatusDetail::Signal(9)));
+        // Init's SIGKILL exit: `Signal(9)` when init itself died
+        // by the signal, or `Code(137)` when the command died by
+        // SIGKILL and init folded it (`init::decode_status`:
+        // 128 + n) — the empirically observed case on .213
+        // (journal: `command-signal, killed by KILL` with a
+        // `limits/oom` record). The `oom_kill` increase gate is
+        // what distinguishes an OOM kill from a self-inflicted
+        // `kill -9`: no increase, no override.
+        let init_oom_killed = matches!(
+            relay.detail,
+            Some(init::StatusDetail::Signal(9)) | Some(init::StatusDetail::Code(137))
+        );
         let after = crate::limits::read_oom_kill_fd(cg);
         let last_seen = *last_oom_kill.lock().expect("last_oom");
         let oom_increased = crate::limits::counter_delta(last_seen, after)
@@ -6064,6 +6116,7 @@ fn start_control(a: &mut SessionControlArgs<'_>) -> Result<SessionControl> {
         detach_slots: execlog::Slots::new(execlog::MAX_DETACHED),
         stop_ended: Mutex::new(Vec::new()),
         spawn_path_seen: std::sync::atomic::AtomicBool::new(false),
+        recent_exits: Mutex::new(Vec::new()),
         next_exec_id: std::sync::atomic::AtomicU64::new(1),
         seq: std::sync::atomic::AtomicU64::new(1),
         conns: Mutex::new(ConnRegistry::default()),

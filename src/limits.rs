@@ -338,6 +338,22 @@ pub fn parse_hisn_units(output: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Stop a scope whose start failed (launcher handshake timeout
+/// or error): the transient scope dies when its cgroup empties,
+/// but a live inner supervisor keeps it populated — so kill the
+/// unit itself. Best-effort, never fatal.
+pub fn cleanup_failed_start(unit: &str) {
+    let Some(systemctl) = find_systemd_tool("systemctl") else {
+        return;
+    };
+    let _ = std::process::Command::new(&systemctl)
+        .args(["--user", "stop", unit])
+        .output();
+    let _ = std::process::Command::new(&systemctl)
+        .args(["--user", "reset-failed", unit])
+        .output();
+}
+
 /// Stale-scope cleanup (plan §3, corrected gate). Lists
 /// `hisn-*.scope` units; a unit is stale iff **both** (a) no live
 /// session dir for its id (`is_stale()` on the dir, or no dir at
@@ -353,25 +369,6 @@ pub fn parse_hisn_units(output: &str) -> Vec<(String, String)> {
 ///
 /// Best-effort: all errors are logged, never fatal. Called from
 /// the same sites as stale session-dir cleanup (F9).
-
-/// Stop a scope whose start failed (launcher handshake timeout
-/// or error): the transient scope dies when its cgroup empties,
-/// but a live inner supervisor keeps it populated — so kill the
-/// unit itself. Best-effort, never fatal. Callers hold the
-/// per-id lock across the call, so a concurrent starter of the
-/// same id cannot have its new scope stopped by this.
-pub fn cleanup_failed_start(unit: &str) {
-    let Some(systemctl) = find_systemd_tool("systemctl") else {
-        return;
-    };
-    let _ = std::process::Command::new(&systemctl)
-        .args(["--user", "stop", unit])
-        .output();
-    let _ = std::process::Command::new(&systemctl)
-        .args(["--user", "reset-failed", unit])
-        .output();
-}
-
 pub fn cleanup_stale(roots: &[PathBuf], uid: u32) {
     let Some(systemctl) = find_systemd_tool("systemctl") else {
         return;
@@ -435,13 +432,16 @@ pub fn cleanup_stale(roots: &[PathBuf], uid: u32) {
         if !sup.is_dir() {
             continue;
         }
-        // Gate (b): the supervisor cgroup must be empty AND the
-        // unit must not be active (no session running at all) —
-        // OR the crash-recovery shape below. 0.7.0 Gate B2: an
-        // ACTIVE unit with a live supervisor pid is never stale;
-        // a unit with an empty supervisor cgroup but a LIVE
-        // supervisor process elsewhere is also never stale (the
-        // supervisor may have moved).
+        // Gate (b): supervisor cgroup empty, or its pid dead.
+        // 0.7.0 Gate B2: the OLD gate required "all pids dead"
+        // BEFORE the ownership test, which then tried to read
+        // /proc/<dead-pid>/cmdline (always empty) — the ownership
+        // proof was unreachable for pids. Now: an ACTIVE unit
+        // with a live supervisor pid is never stale; a unit
+        // with an empty supervisor cgroup but a LIVE supervisor
+        // process elsewhere is also never stale (the supervisor
+        // may have moved). Only: supervisor cgroup empty AND
+        // unit not active (no session running at all).
         //
         // Crash-recovery exception (Gate F, 0.7.0 re-check): a
         // supervisor SIGKILLed while sandbox workloads still run

@@ -54,13 +54,13 @@ __limits | __sign | __e2e067)
   # the real one (systemd-run --user needs the user bus socket
   # there) — sessions are namespaced by their host070- ids.
   export XDG_STATE_HOME="$STATE" XDG_CACHE_HOME="$W/cache"
+  P=0; F=0
   if [ -z "${XDG_RUNTIME_DIR:-}" ] || [ ! -d "$XDG_RUNTIME_DIR" ]; then
     echo "INFO  XDG_RUNTIME_DIR unavailable on this host; this leg skips"
     echo "E2E: pass=$P fail=$F skip=1"
     exit 0
   fi
   trap 'for s in $($HISN ls </dev/null 2>/dev/null | awk "NR>1 && \$1~/^host070-/{print \$1}"); do $HISN stop "$s" >/dev/null 2>&1; done' TERM INT HUP EXIT
-  P=0; F=0
   ok()  { P=$((P + 1)); echo "PASS  $1"; }
   bad() { F=$((F + 1)); echo "FAIL: $1 -- $(printf '%s' "${2:-}" | tr '\n' ' ' | head -c 300)"; }
   # Per-run unique session ids: a leftover session with the same id
@@ -208,7 +208,6 @@ TOML
     esac
     case "$SEATLINE" in
       *'"exec_id":"e-'*|*'"exec_id":null'*) ok "ssh/sign exec_id is e-<n> or null" ;;
-      *'"exec_id":'*) ok "ssh/sign exec_id present" ;;
       *) bad "ssh/sign exec_id field" "$SEATLINE" ;;
     esac
     [ "$SIGN_OK" = 1 ] && ok "signing-session signs via proxy" || bad "signing-session signs via proxy" "ssh-keygen -Y sign failed"
@@ -296,7 +295,7 @@ gate_counts() {
     n=$((n + 1)); say "$1 RESULT line $n (leak suite, then compat_063): $line"
   done < <(grep '^RESULT: ' "$log")
   if [ "$n" -lt 1 ]; then
-    STEPS=$((STEPS + 1)); FAIL=$((FAIL + 1)); say "$1: FAIL (no leak-suite RESULT line in the gate log)"
+    FAIL=$((FAIL + 1)); say "$1: FAIL (no leak-suite RESULT line in the gate log)"
   fi
   grep -E '^release-gate: OK (net-harness|compat-063)' "$log" | sed "s/^/$1: /" | tee -a "$SUMMARY"
   grep '^release-gate: SKIP' "$log" | sed "s/^/$1: /" | tee -a "$SUMMARY"
@@ -311,6 +310,17 @@ unit_counts() {
 say "host-verify-0.7.0: kernel $(uname -r), user $(id -un), commit $(git rev-parse --short HEAD), logs in $LOGDIR"
 COMMIT=$(git rev-parse HEAD)
 REG="/tmp/hisn-$(id -u)/names.json"
+# R8: the `hisn ls` starting state — captured BEFORE every step
+# of this run (right after the header), so a session leaked by
+# any leg can never be part of the baseline. A `hisn ls` failure
+# here means the binary is unusable: fail closed.
+LS_START=$("$HISN" ls < /dev/null 2>/dev/null)
+LS_START_RC=$?
+if [ "$LS_START_RC" -ne 0 ]; then
+  say "FAIL: hisn ls (starting state) exited $LS_START_RC"
+  echo "HOST-VERIFY-070: pass=0 fail=1 timeout=0 skipped=0 log=$LOGDIR"
+  exit 1
+fi
 
 # Build from a clean target/. R2: always builds the current commit
 # from a clean target/, prints the commit hash and the version of
@@ -319,7 +329,11 @@ rm -rf "$ROOT/target"
 step build 1800 "Finished" cargo build --locked --release
 if [ ! -x "$HISN" ]; then
   say "FAIL: $HISN is missing after the build"
+  # A missing binary is a state the script must abort on (every
+  # later step would fail vacuously); count the build step as
+  # failed only and exit through the summary path.
   FAIL=$((FAIL + 1))
+  echo "HOST-VERIFY-070: pass=$PASS fail=$FAIL timeout=$TIMEOUT skipped=$SKIP log=$LOGDIR"
 else
   say "binary under test: $HISN commit $COMMIT version $("$HISN" --version 2>&1 | head -n 1)"
 fi
@@ -374,18 +388,20 @@ e2e_lines e2e-sign
 STEPS=$((STEPS + 1))
 REG_AFTER="$(reg_snapshot)"
 if [ ! -f "$REG" ]; then
-  # R6: the registry file does not exist here, so this step SKIPs
-  # (it is not a PASS).
-  SKIP=$((SKIP + 1)); say "step names-registry: SKIP (registry file $REG does not exist)"
+  # R6: the registry file does not exist at the START of the run,
+  # so this step SKIPs (it is not a PASS). A registry that appears
+  # during the run (absent-before -> present-after) is a change,
+  # not a SKIP.
+  if [ "$REG_BEFORE" = "none" ]; then
+    SKIP=$((SKIP + 1)); say "step names-registry: SKIP (registry file $REG does not exist)"
+  else
+    FAIL=$((FAIL + 1)); say "step names-registry: FAIL (registry disappeared: [$REG_BEFORE] -> absent)"
+  fi
 elif [ "$REG_BEFORE" = "$REG_AFTER" ]; then
   PASS=$((PASS + 1)); say "step names-registry: PASS (host070- entries unchanged by the end-to-end steps)"
 else
   FAIL=$((FAIL + 1)); say "step names-registry: FAIL (host070- entries changed: [$REG_BEFORE] -> [$REG_AFTER])"
 fi
-
-# Start-state snapshot: `hisn ls` before the e2e legs (R8 needs the
-# starting state; the script must end back at it).
-LS_START=$("$HISN" ls < /dev/null 2>/dev/null | head)
 
 # End-state check: no host070- session may survive this script.
 # R8: if `hisn ls` is not back to its starting state (a host070-
@@ -400,14 +416,28 @@ fi
 
 STEPS=$((STEPS + 1))
 if command -v script >/dev/null 2>&1; then
-  PASS=$((PASS + 1)); say "step pty-leg: PASS (\`script\` found, release gate covers the pty leg)"
+  # The pty leg is run by `make release-gate` below (step 6:
+  # leak-suite-pty). This step only records that the named tool
+  # exists here; the gate's own SKIP line (printed by gate_counts
+  # from the gate log) is what proves the leg ran — a `script`
+  # that the gate then SKIPped still shows as such there.
+  PASS=$((PASS + 1)); say "step pty-leg: PASS (\`script\` present; the gate's leak-suite-pty line is the proof it ran)"
 else
   SKIP=$((SKIP + 1)); say "step pty-leg: SKIP (\`script\` is not installed, the gate skips it)"
 fi
 
 STEPS=$((STEPS + 1))
 if command -v rustup >/dev/null 2>&1; then
-  PASS=$((PASS + 1)); say "step cross-lint: PASS (rustup found, release gate covers cross-target lint)"
+  # Cross-lint is the same shape: `rustup target list --installed`
+  # must contain a non-host target for the gate to actually lint
+  # it. Without one, this step SKIPs with the named reason (R1),
+  # rather than passing on `rustup` alone.
+  NONHOST=$(rustup target list --installed 2>/dev/null | grep -v "$(rustc -vV 2>/dev/null | sed -n 's/^host: //p')" | head -n 1)
+  if [ -n "$NONHOST" ]; then
+    PASS=$((PASS + 1)); say "step cross-lint: PASS (non-host target $NONHOST installed; gate lints it)"
+  else
+    SKIP=$((SKIP + 1)); say "step cross-lint: SKIP (rustup installed but no non-host target; gate cannot cross-lint)"
+  fi
 else
   SKIP=$((SKIP + 1)); say "step cross-lint: SKIP (rustup is not installed)"
 fi
@@ -438,17 +468,24 @@ fi
 git worktree remove --force "$OLDDIR" >/dev/null 2>&1
 git worktree prune >/dev/null 2>&1
 say "worktrees left: $(git worktree list | wc -l) (1 = only the repo itself)"
-# R8 (end-state): `hisn ls` must be back to its starting state — no
-# host070- session left, and the same number of sessions as at start.
+# R8 (end-state): `hisn ls` must be back to its starting state —
+# the session-id set must be exactly the starting set (no
+# host070- sessions, no sessions added or removed, and a
+# `hisn ls` failure to read is FAIL, never PASS).
 STEPS=$((STEPS + 1))
-LS_END=$("$HISN" ls < /dev/null 2>/dev/null | head)
-LS_END_COUNT=$(printf '%s' "$LS_END" | wc -l)
-LS_START_COUNT=$(printf '%s' "$LS_START" | wc -l)
-LEFT2=$("$HISN" ls < /dev/null 2>/dev/null | awk 'NR>1 && $1 ~ /^host070-/ {print $1}' | head)
-if [ -z "$LEFT2" ] && [ "$LS_END_COUNT" -le "$LS_START_COUNT" ]; then
-  PASS=$((PASS + 1)); say "step end-state: PASS (hisn ls back to starting state)"
+LS_END=$("$HISN" ls < /dev/null 2>/dev/null)
+LS_END_RC=$?
+if [ "$LS_END_RC" -ne 0 ]; then
+  FAIL=$((FAIL + 1)); say "step end-state: FAIL (hisn ls exited $LS_END_RC)"
 else
-  FAIL=$((FAIL + 1)); say "step end-state: FAIL (left: $LEFT2; lines $LS_START_COUNT -> $LS_END_COUNT)"
+  IDS_START=$(printf '%s\n' "$LS_START" | awk 'NR>1 {print $1}' | sort)
+  IDS_END=$(printf '%s\n' "$LS_END" | awk 'NR>1 {print $1}' | sort)
+  LEFT2=$(printf '%s\n' "$IDS_END" | grep '^host070-' | head)
+  if [ -z "$LEFT2" ] && [ "$IDS_START" = "$IDS_END" ]; then
+    PASS=$((PASS + 1)); say "step end-state: PASS (hisn ls back to starting state)"
+  else
+    FAIL=$((FAIL + 1)); say "step end-state: FAIL (left: $LEFT2; started: [$(printf '%s' "$IDS_START" | tr '\n' ' ')], ended: [$(printf '%s' "$IDS_END" | tr '\n' ' ')])"
+  fi
 fi
 say "log=$LOGDIR"
 # R7: the summary is computed from the recorded per-step results;

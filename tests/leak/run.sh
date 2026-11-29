@@ -4396,7 +4396,7 @@ else
     skip "LIM session limits" "cgroup v2 controllers not delegated on this host"
     rm -rf "$LIM_CWD"
   else
-    "$HISN" run --policy "$LIM_POL" --session-id "lim-$$" --memory 256M --pids 64 --detach \
+    "$HISN" run --policy "$LIM_POL" --session-id "lim-$$" --memory 256M --cpus 0.5 --pids 64 --detach \
       </dev/null >"$WORK/lim.out" 2>"$WORK/lim.err" & LIM_PID=$!
     SESSIONS+=("$LIM_PID")
     lim_ready=0
@@ -4416,12 +4416,28 @@ for s in json.load(sys.stdin)["sessions"]:
     if s["id"] == sys.argv[1]:
         l = s.get("limits") or {}
         u = s.get("usage") or {}
-        print(l.get("memory_bytes"), l.get("swap_bytes"), l.get("pids"), u.get("memory_current") is not None, u.get("pids_current") is not None)
+        print(l.get("memory_bytes"), l.get("swap_bytes"), l.get("pids"), l.get("cpu_quota"), u.get("memory_current") is not None, u.get("pids_current") is not None)
 ' "lim-$$")
       case "$LIM_LS" in
-        "268435456 0 64 True True") pass "LIM ls --json reports limits and usage" ;;
+        "268435456 0 64 50000 True True") pass "LIM ls --json reports limits and usage" ;;
         *) fail "LIM ls --json reports limits and usage" "got [$LIM_LS]" ;;
       esac
+      # Host-side proof the requested cpu quota was applied:
+      # cpu.max in session/ must read "50000 100000" (0.5 cpus).
+      # The subpath is read from the persisted limits.json (the
+      # same file ls --json is built from), outside the sandbox.
+      LIM_SUB=$(python3 -c '
+import glob, json, os, sys
+base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+for f in glob.glob(base + "/hisn/workspaces/*/lim-$$/limits.json"):
+    print(json.load(open(f)).get("cgroup_subpath", ""))
+' 2>/dev/null | head -n 1)
+      if [ -n "$LIM_SUB" ]; then
+        CPUQ=$(cat "/sys/fs/cgroup/$LIM_SUB/cpu.max" 2>/dev/null)
+        [ "$CPUQ" = "50000 100000" ] && pass "LIM cpu quota applied (0.5 cpus)" || fail "LIM cpu quota applied (0.5 cpus)" "cpu.max=$CPUQ"
+      else
+        fail "LIM cpu quota applied (0.5 cpus)" "subpath not found in limits.json"
+      fi
       # Journal: one limits/applied, nothing else.
       LIM_J=$("$HISN" journal --session "lim-$$" --json 2>/dev/null | python3 -c '
 import json, sys
@@ -4431,7 +4447,12 @@ for line in sys.stdin:
         print(r["data"].get("spawn_path"), r["data"].get("memory_bytes"), r["data"].get("pids"))
 ' 2>/dev/null)
       case "$LIM_J" in
-        "clone3 268435456 64") pass "LIM journal carries one limits/applied" ;;
+        # spawn_path is the FIRST exec's placement: clone3 on
+        # 5.7+, self-move only on kernels without clone3(2)
+        # (ENOSYS/EINVAL fallback). Either is a real placement;
+        # anything else (or nothing) is not.
+        "clone3 268435456 64") pass "LIM journal carries one limits/applied (clone3)" ;;
+        "self-move 268435456 64") pass "LIM journal carries one limits/applied (self-move fallback)" ;;
         *) fail "LIM journal carries one limits/applied" "got [$LIM_J]" ;;
       esac
       # Sandbox cannot see or write the cgroupfs.

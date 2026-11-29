@@ -49,8 +49,16 @@ __limits | __sign | __e2e067)
   MODE=${1#__}
   W=$2
   RUN="$W/run"; STATE="$W/state"; CWD="$W/cwd"
-  mkdir -p "$RUN/hisn" "$STATE" "$CWD"; chmod 700 "$RUN" "$W"
-  export XDG_RUNTIME_DIR="$RUN" XDG_STATE_HOME="$STATE" XDG_CACHE_HOME="$W/cache"
+  mkdir -p "$RUN/hisn" "$STATE" "$CWD"; chmod 700 "$RUN/hisn" "$W"
+  # Isolation: state + cache are per-run; the runtime dir must stay
+  # the real one (systemd-run --user needs the user bus socket
+  # there) — sessions are namespaced by their host070- ids.
+  export XDG_STATE_HOME="$STATE" XDG_CACHE_HOME="$W/cache"
+  if [ -z "${XDG_RUNTIME_DIR:-}" ] || [ ! -d "$XDG_RUNTIME_DIR" ]; then
+    echo "INFO  XDG_RUNTIME_DIR unavailable on this host; this leg skips"
+    echo "E2E: pass=$P fail=$F skip=1"
+    exit 0
+  fi
   trap 'for s in $($HISN ls </dev/null 2>/dev/null | awk "NR>1 && \$1~/^host070-/{print \$1}"); do $HISN stop "$s" >/dev/null 2>&1; done' TERM INT HUP EXIT
   P=0; F=0
   ok()  { P=$((P + 1)); echo "PASS  $1"; }

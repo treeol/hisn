@@ -7027,12 +7027,13 @@ mod tests {
     #[test]
     fn classify_peer_pidfd_table() {
         let err = |code| std::io::Error::from_raw_os_error(code);
+        // SAFETY: dup of stderr, guarded by assert.
+        let raw = unsafe { libc::dup(libc::STDERR_FILENO) };
+        assert!(raw >= 0, "dup(stderr) failed");
+        // SAFETY: dup returned a valid fd.
+        let dup = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
         assert!(matches!(
-            crate::ssh_agent::classify_peer_pidfd(Ok(unsafe {
-                std::os::fd::OwnedFd::from_raw_fd(
-                    libc::dup(libc::STDERR_FILENO),
-                )
-            })),
+            crate::ssh_agent::classify_peer_pidfd(Ok(dup)),
             crate::ssh_agent::PidfdClass::Pinned(_)
         ));
         assert!(matches!(

@@ -965,12 +965,14 @@ pub fn pidfd_alive(pidfd: RawFd) -> bool {
     if !exists {
         return false;
     }
-    poll_pidfd_readable(pidfd) == false
+    pidfd_exited(pidfd) == false
 }
 
-/// Non-blocking poll: is the pidfd readable (process exited)?
-/// False on any error (fail closed: unreadable pidfd = alive).
-fn poll_pidfd_readable(pidfd: RawFd) -> bool {
+/// Has the process behind `pidfd` exited? Poll-based, fail-closed:
+/// ANY poll error or any readiness (POLLIN | POLLHUP | POLLERR |
+/// POLLNVAL) means exited (`true`). This makes `pidfd_alive`
+/// fail-closed on poll failure, not fail-open.
+fn pidfd_exited(pidfd: RawFd) -> bool {
     // SAFETY: valid pointer to a single pollfd for a live fd.
     let mut pfd = libc::pollfd {
         fd: pidfd,
@@ -978,7 +980,8 @@ fn poll_pidfd_readable(pidfd: RawFd) -> bool {
         revents: 0,
     };
     let r = unsafe { libc::poll(&mut pfd, 1, 0) };
-    r == 1 && (pfd.revents & libc::POLLIN) != 0
+    // Errors and non-timeout events all mean exited (fail closed).
+    r != 0 || pfd.revents != 0
 }
 
 /// 0.4.1 step 2: wait until `cond` is true, checking immediately and then on

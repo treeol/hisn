@@ -4392,6 +4392,12 @@ else
   grep -qw memory /sys/fs/cgroup/cgroup.controllers 2>/dev/null || lim_need=1
   grep -qw pids /sys/fs/cgroup/cgroup.controllers 2>/dev/null || lim_need=1
   grep -qw cpu /sys/fs/cgroup/cgroup.controllers 2>/dev/null || lim_need=1
+  # Delegated controllers are not enough: the user manager must be
+  # reachable (the launcher's `systemd-run --user` connects via the
+  # session bus). Without it the whole block skips with the named
+  # reason; the fail-closed case below still runs and asserts the
+  # 125 + E_LIMITS_UNAVAILABLE refusal.
+  systemctl --user is-system-running >/dev/null 2>&1 || lim_need=1
   if [ "$lim_need" != 0 ]; then
     # The MANIFEST guard requires every `LIM: …` entry to produce
     # a line; one aggregate skip would fail it on hosts without
@@ -5037,7 +5043,8 @@ for line in sys.stdin:
         rm -rf "$LIM_S_CWD"
       fi
     fi
-    rm -rf "$LIM_CWD" "$LIM_SVC_CWD"
+    rm -rf "$LIM_CWD"
+    [ -n "${LIM_SVC_CWD:-}" ] && rm -rf "$LIM_SVC_CWD"
   fi
 fi
 

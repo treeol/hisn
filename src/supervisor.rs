@@ -5482,17 +5482,30 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
     // The synchronous re-read happens here, after init's exit is
     // known, so the delta vs the last tick is the kill's own
     // contribution (the watcher may not have ticked yet).
-    let cause = if session_cgroup_fd.is_some() {
+    let cause = if let Some(cg) = &session_cgroup_fd {
         // Stop the watchers FIRST (Gate B3 race + ordering):
-        // `oom_seen_since` is final only after the join, and
+        // both signals below are final only after the join, and
         // watcher records precede `session/stop` in the journal.
         watcher_stop.store(true, std::sync::atomic::Ordering::SeqCst);
         for h in watchers {
             let _ = h.join();
         }
+        // Plan 4: "on init's SIGKILL exit, the supervisor
+        // synchronously re-reads session/memory.events and
+        // compares oom_kill against the last observed count".
+        // The re-read (vs the watcher's stamp) catches kills the
+        // 100 ms watcher never ticked on — a fast foreground OOM
+        // ends the session within one tick (Gate B3 rerun).
+        let re_read_increased = crate::limits::counter_delta(
+            *last_oom_kill.lock().expect("last_oom"),
+            crate::limits::read_oom_kill_fd(cg),
+        )
+        .is_some_and(|d| d > 0);
+        let oom_seen =
+            oom_seen_since.load(std::sync::atomic::Ordering::SeqCst) || re_read_increased;
         oom_cause(
             relay.detail,
-            oom_seen_since.load(std::sync::atomic::Ordering::SeqCst),
+            oom_seen,
             stop_requested,
             idle_expired_after.is_some(),
             !relay.signals.is_empty(),

@@ -4429,9 +4429,10 @@ for s in json.load(sys.stdin)["sessions"]:
       LIM_SUB=$(python3 -c '
 import glob, json, os, sys
 base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
-for f in glob.glob(base + "/hisn/workspaces/*/lim-$$/limits.json"):
+sid = sys.argv[1]
+for f in glob.glob(base + "/hisn/workspaces/*/" + sid + "/limits.json"):
     print(json.load(open(f)).get("cgroup_subpath", ""))
-' 2>/dev/null | head -n 1)
+' "lim-$$" 2>/dev/null | head -n 1)
       if [ -n "$LIM_SUB" ]; then
         CPUQ=$(cat "/sys/fs/cgroup/$LIM_SUB/cpu.max" 2>/dev/null)
         [ "$CPUQ" = "50000 100000" ] && pass "LIM cpu quota applied (0.5 cpus)" || fail "LIM cpu quota applied (0.5 cpus)" "cpu.max=$CPUQ"

@@ -248,6 +248,7 @@ STEPS=0
 step() {
   local name=$1 to=$2 want=$3 rc t0 t1 log="$LOGDIR/$1.log"
   shift 3
+  LASTSTEP_FAILED=0
   STEPS=$((STEPS + 1))
   t0=$(date +%s)
   say "step $name: start (timeout ${to}s)"
@@ -255,14 +256,14 @@ step() {
   rc=$?
   t1=$(date +%s)
   if [ "$rc" -eq 124 ]; then
-    TIMEOUT=$((TIMEOUT + 1)); FAIL=$((FAIL + 1))
+    TIMEOUT=$((TIMEOUT + 1)); FAIL=$((FAIL + 1)); LASTSTEP_FAILED=1
     say "step $name: TIMEOUT after $((t1 - t0))s (limit ${to}s)"
   elif [ "$rc" -ne 0 ]; then
-    FAIL=$((FAIL + 1)); say "step $name: FAIL exit $rc after $((t1 - t0))s"
+    FAIL=$((FAIL + 1)); LASTSTEP_FAILED=1; say "step $name: FAIL exit $rc after $((t1 - t0))s"
   elif grep -q '^FAIL[: ]' "$log"; then
-    FAIL=$((FAIL + 1)); say "step $name: FAIL ($(grep -m1 '^FAIL[: ]' "$log" | head -c 200)) after $((t1 - t0))s"
+    FAIL=$((FAIL + 1)); LASTSTEP_FAILED=1; say "step $name: FAIL ($(grep -m1 '^FAIL[: ]' "$log" | head -c 200)) after $((t1 - t0))s"
   elif ! grep -qF -- "$want" "$log"; then
-    FAIL=$((FAIL + 1)); say "step $name: FAIL expected text [$want] missing after $((t1 - t0))s"
+    FAIL=$((FAIL + 1)); LASTSTEP_FAILED=1; say "step $name: FAIL expected text [$want] missing after $((t1 - t0))s"
   elif grep -q '^E2E: pass=[0-9]* fail=[0-9]* skip=1' "$log"; then
     # R1: a sub-leg that skipped counts as SKIP, never PASS.
     SKIP=$((SKIP + 1)); say "step $name: SKIP (sub-leg skipped for a named missing resource) after $((t1 - t0))s"
@@ -294,8 +295,16 @@ gate_counts() {
   while IFS= read -r line; do
     n=$((n + 1)); say "$1 RESULT line $n (leak suite, then compat_063): $line"
   done < <(grep '^RESULT: ' "$log")
-  if [ "$n" -lt 1 ]; then
-    FAIL=$((FAIL + 1)); say "$1: FAIL (no leak-suite RESULT line in the gate log)"
+  # gate_counts is called right after `step release-gate-*`,
+  # which already counted the step (PASS or FAIL). A missing
+  # RESULT line converts a step-PASS into a FAIL by moving the
+  # count, never by adding a new one — so PASS+FAIL+SKIP stays
+  # equal to STEPS (R7). If the step already failed, the counts
+  # are already right and this is a no-op.
+  if [ "$n" -lt 1 ] && [ "$LASTSTEP_FAILED" = 0 ]; then
+    PASS=$((PASS - 1)); FAIL=$((FAIL + 1)); say "$1: FAIL (no leak-suite RESULT line in the gate log)"
+  elif [ "$n" -lt 1 ]; then
+    say "$1: (no leak-suite RESULT line; the step already failed)"
   fi
   grep -E '^release-gate: OK (net-harness|compat-063)' "$log" | sed "s/^/$1: /" | tee -a "$SUMMARY"
   grep '^release-gate: SKIP' "$log" | sed "s/^/$1: /" | tee -a "$SUMMARY"
@@ -310,17 +319,8 @@ unit_counts() {
 say "host-verify-0.7.0: kernel $(uname -r), user $(id -un), commit $(git rev-parse --short HEAD), logs in $LOGDIR"
 COMMIT=$(git rev-parse HEAD)
 REG="/tmp/hisn-$(id -u)/names.json"
-# R8: the `hisn ls` starting state — captured BEFORE every step
-# of this run (right after the header), so a session leaked by
-# any leg can never be part of the baseline. A `hisn ls` failure
-# here means the binary is unusable: fail closed.
-LS_START=$("$HISN" ls < /dev/null 2>/dev/null)
-LS_START_RC=$?
-if [ "$LS_START_RC" -ne 0 ]; then
-  say "FAIL: hisn ls (starting state) exited $LS_START_RC"
-  echo "HOST-VERIFY-070: pass=0 fail=1 timeout=0 skipped=0 log=$LOGDIR"
-  exit 1
-fi
+LS_START=""
+LS_START_RC=0
 
 # Build from a clean target/. R2: always builds the current commit
 # from a clean target/, prints the commit hash and the version of
@@ -330,13 +330,25 @@ step build 1800 "Finished" cargo build --locked --release
 if [ ! -x "$HISN" ]; then
   say "FAIL: $HISN is missing after the build"
   # A missing binary is a state the script must abort on (every
-  # later step would fail vacuously); count the build step as
-  # failed only and exit through the summary path.
-  FAIL=$((FAIL + 1))
+  # later step would fail vacuously). FAIL counts the build step
+  # only once (step() already recorded it as failed); do not
+  # double-count, and do not print a second summary line.
   echo "HOST-VERIFY-070: pass=$PASS fail=$FAIL timeout=$TIMEOUT skipped=$SKIP log=$LOGDIR"
-else
-  say "binary under test: $HISN commit $COMMIT version $("$HISN" --version 2>&1 | head -n 1)"
+  exit 1
 fi
+# R8: the `hisn ls` starting state — captured AFTER the build
+# (the binary must be the one under test) and BEFORE any step
+# that can create sessions, so a session leaked by any leg can
+# never be part of the baseline. A `hisn ls` failure here means
+# the binary is unusable: fail closed.
+LS_START=$("$HISN" ls < /dev/null 2>/dev/null)
+LS_START_RC=$?
+if [ "$LS_START_RC" -ne 0 ]; then
+  say "FAIL: hisn ls (starting state) exited $LS_START_RC"
+  echo "HOST-VERIFY-070: pass=0 fail=1 timeout=0 skipped=0 log=$LOGDIR"
+  exit 1
+fi
+say "binary under test: $HISN commit $COMMIT version $("$HISN" --version 2>&1 | head -n 1)"
 
 # v0.6.7 comparison binary: worktree of the tag, own target dir.
 # The target dir is removed first so a stale binary cannot satisfy
@@ -362,12 +374,17 @@ step fmt 300 "fmt: ok" bash -c 'cargo fmt --check && echo "fmt: ok"'
 step clippy 900 "clippy: ok" bash -c 'cargo clippy --locked --all-targets -- -D warnings && echo "clippy: ok"'
 
 reg_snapshot() {
-  python3 - "$REG" <<'PY' 2>/dev/null
+  # Prints exactly one of: the selected entries (readable file),
+  # "absent" (no file), or "unreadable" (exists but not JSON).
+  # "absent" and "unreadable" are distinct: a corrupt registry
+  # before AND after must not count as "unchanged".
+  if [ ! -f "$REG" ]; then echo "absent"; return; fi
+  python3 - "$REG" <<'PY' 2>/dev/null || echo "unreadable"
 import json, sys
 try:
     d = json.load(open(sys.argv[1]))
 except Exception:
-    print("none"); sys.exit(0)
+    print("unreadable"); sys.exit(1)
 items = d.get("names", d) if isinstance(d, dict) else d
 if isinstance(items, dict):
     sel = {k: v for k, v in items.items() if str(k).startswith("host070-")}
@@ -387,16 +404,12 @@ e2e_lines e2e-sign
 
 STEPS=$((STEPS + 1))
 REG_AFTER="$(reg_snapshot)"
-if [ ! -f "$REG" ]; then
-  # R6: the registry file does not exist at the START of the run,
-  # so this step SKIPs (it is not a PASS). A registry that appears
-  # during the run (absent-before -> present-after) is a change,
-  # not a SKIP.
-  if [ "$REG_BEFORE" = "none" ]; then
-    SKIP=$((SKIP + 1)); say "step names-registry: SKIP (registry file $REG does not exist)"
-  else
-    FAIL=$((FAIL + 1)); say "step names-registry: FAIL (registry disappeared: [$REG_BEFORE] -> absent)"
-  fi
+if [ "$REG_BEFORE" = "absent" ] && [ "$REG_AFTER" = "absent" ]; then
+  # R6: the registry file does not exist at the START of the run
+  # and did not appear during it, so this step SKIPs (not a PASS).
+  SKIP=$((SKIP + 1)); say "step names-registry: SKIP (registry file $REG does not exist)"
+elif [ "$REG_BEFORE" = "unreadable" ] || [ "$REG_AFTER" = "unreadable" ]; then
+  FAIL=$((FAIL + 1)); say "step names-registry: FAIL (registry unreadable: [$REG_BEFORE] -> [$REG_AFTER])"
 elif [ "$REG_BEFORE" = "$REG_AFTER" ]; then
   PASS=$((PASS + 1)); say "step names-registry: PASS (host070- entries unchanged by the end-to-end steps)"
 else
@@ -414,37 +427,39 @@ else
   FAIL=$((FAIL + 1)); say "step sessions-clean: FAIL (left behind: $LEFT)"
 fi
 
-STEPS=$((STEPS + 1))
-if command -v script >/dev/null 2>&1; then
-  # The pty leg is run by `make release-gate` below (step 6:
-  # leak-suite-pty). This step only records that the named tool
-  # exists here; the gate's own SKIP line (printed by gate_counts
-  # from the gate log) is what proves the leg ran — a `script`
-  # that the gate then SKIPped still shows as such there.
-  PASS=$((PASS + 1)); say "step pty-leg: PASS (\`script\` present; the gate's leak-suite-pty line is the proof it ran)"
-else
-  SKIP=$((SKIP + 1)); say "step pty-leg: SKIP (\`script\` is not installed, the gate skips it)"
-fi
-
-STEPS=$((STEPS + 1))
-if command -v rustup >/dev/null 2>&1; then
-  # Cross-lint is the same shape: `rustup target list --installed`
-  # must contain a non-host target for the gate to actually lint
-  # it. Without one, this step SKIPs with the named reason (R1),
-  # rather than passing on `rustup` alone.
-  NONHOST=$(rustup target list --installed 2>/dev/null | grep -v "$(rustc -vV 2>/dev/null | sed -n 's/^host: //p')" | head -n 1)
-  if [ -n "$NONHOST" ]; then
-    PASS=$((PASS + 1)); say "step cross-lint: PASS (non-host target $NONHOST installed; gate lints it)"
-  else
-    SKIP=$((SKIP + 1)); say "step cross-lint: SKIP (rustup installed but no non-host target; gate cannot cross-lint)"
-  fi
-else
-  SKIP=$((SKIP + 1)); say "step cross-lint: SKIP (rustup is not installed)"
-fi
-
 step release-gate-plain 3600 "release-gate: summary" \
   env -u HISN_TEST_ROOTFS -u HISN_BIG_TESTS make release-gate
 gate_counts release-gate-plain
+
+# pty-leg and cross-lint are decided AFTER release-gate-plain,
+# from the gate log itself: a PASS requires the gate's own
+# OK/PASS line for that leg, a SKIP requires its named-tool or
+# named-target reason in the gate log (R1). A tool/target that
+# is present but whose leg the gate skipped is a SKIP, not a
+# PASS — the pre-gate `command -v` proxy is NOT the verdict.
+GATELOG="$LOGDIR/release-gate-plain.log"
+PTY_PRESENT=0; NONHOST=""
+command -v script >/dev/null 2>&1 && PTY_PRESENT=1
+if command -v rustup >/dev/null 2>&1; then
+  NONHOST=$(rustup target list --installed 2>/dev/null | grep -v "$(rustc -vV 2>/dev/null | sed -n 's/^host: //p')" | head -n 1)
+fi
+STEPS=$((STEPS + 1))
+if grep -q '^release-gate: OK leak-suite-pty' "$GATELOG" || grep -q '^PASS .*pty' "$GATELOG"; then
+  PASS=$((PASS + 1)); say "step pty-leg: PASS (gate log shows the pty leg ran)"
+elif grep -q '^release-gate: SKIP leak-suite-pty' "$GATELOG"; then
+  SKIP=$((SKIP + 1)); say "step pty-leg: SKIP (gate skipped the pty leg: no \`script\` on this host)"
+else
+  FAIL=$((FAIL + 1)); say "step pty-leg: FAIL (\`script\` present but the gate has no pty-leg OK or SKIP line)"
+fi
+
+STEPS=$((STEPS + 1))
+if [ -n "$NONHOST" ] && grep -qi 'cross.*lint\|clippy.*target\|target.*clippy' "$GATELOG"; then
+  PASS=$((PASS + 1)); say "step cross-lint: PASS (non-host target $NONHOST; gate log shows cross lint)"
+elif [ -z "$NONHOST" ]; then
+  SKIP=$((SKIP + 1)); say "step cross-lint: SKIP (rustup installed but no non-host target; gate cannot cross-lint)"
+else
+  FAIL=$((FAIL + 1)); say "step cross-lint: FAIL (non-host target $NONHOST installed but the gate log has no cross-lint line)"
+fi
 
 # R5: the rootfs is found through hisn itself (list + path, first
 # entry) or HISN_TEST_ROOTFS; never a hard-coded name or path. The

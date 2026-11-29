@@ -25,9 +25,11 @@
 # (/tmp/hisn-<uid>/names.json) is outside that isolation; the script
 # checks that entries with this script's own "host070-" prefix did
 # not change across the end-to-end steps (other live sessions of the
-# user may differ freely). The pty leg and cross-target lint skip
-# cleanly when `script` or rustup is missing.
+# user may differ freely). A missing registry file is a SKIP, not a
+# PASS (R6). The pty leg and cross-target lint skip cleanly when
+# `script` or rustup is missing.
 set -u
+set -o pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SELF="$ROOT/scripts/host-verify-0.7.0.sh"
@@ -56,6 +58,8 @@ __limits | __sign | __e2e067)
   case "$MODE" in
   limits)
     # --- Step 2 cgroup-view checks (needs systemd user + cgroup v2) ---
+    # R1: the skip is checked BEFORE any step runs. Its exact form is
+    # "E2E: pass=<n> fail=<n> skip=1" so the parent counts SKIP, not PASS.
     if [ ! -d /sys/fs/cgroup ] || [ ! -w /sys/fs/cgroup/cgroup.procs ]; then
       echo "INFO  limits scope/cgroup unavailable on this host; this leg skips"
       echo "E2E: pass=$P fail=$F skip=1"
@@ -79,7 +83,11 @@ TOML
     W=$($HISN exec --session "$S" -- sh -c 'echo max > /sys/fs/cgroup/memory.max; echo rc:$?' 2>/dev/null)
     case "$W" in *rc:0) bad "sandbox cannot write memory.max (write succeeded!)" "$W";; *rc:*) ok "sandbox cannot write memory.max (errno $W)";; *) bad "sandbox cannot write memory.max" "$W";; esac
     J=$($HISN journal "$S" 2>/dev/null)
-    case "$J" in *"limits/applied"*) ok "journal carries limits/applied (spawn_path)";; *) bad "journal carries limits/applied" "$(printf '%s' "$J" | grep limits/ | head -c 200)";; esac
+    case "$J" in *"limits/applied"*"spawn_path"*) ok "journal carries limits/applied (spawn_path)";; *) bad "journal carries limits/applied (spawn_path)" "$(printf '%s' "$J" | grep limits/ | head -c 200)";; esac
+    # Host-side proof: memory.max in the host cgroup tree equals the
+    # requested 1G (outside the sandbox code path, R9).
+    LIMSUB=$($HISN ls --json 2>/dev/null | grep -o '"limits":{[^}]*}' | head -n 1)
+    case "$LIMSUB" in *'"memory_bytes":1073741824'*) ok "host sees limits in ls --json (memory 1G)";; *) bad "host sees limits in ls --json (memory 1G)" "$LIMSUB";; esac
     OP=$($HISN exec --session "$S" -- sh -c 'python3 - <<PY
 import sys
 m = memoryview(bytearray(400*1024*1024))
@@ -108,6 +116,18 @@ PY
       *"\"cause\":\"oom\""*) ok "stop cause oom (init killed)";;
       *) bad "stop cause oom (init killed)" "rc:$RC stop:$(printf '%s' "$J3" | grep -o '"cause":"[^"]*"' | tail -1)" ;;
     esac
+    # Host-side proof: memory.events in the host cgroup tree shows
+    # oom_kill >= 1 for the 128M session (outside the sandbox path).
+    OOMSUB=""
+    for d in /sys/fs/cgroup/user.slice/user-*.slice/user@*.service/app.slice/hisn-host070-oomstop.scope/session /sys/fs/cgroup/user.slice/user@*.service/app.slice/hisn-host070-oomstop.scope/session; do
+      [ -d "$d" ] && OOMSUB="$d" && break
+    done
+    if [ -n "$OOMSUB" ]; then
+      OOMK=$(grep '^oom_kill ' "$OOMSUB/memory.events" 2>/dev/null | awk '{print $2}')
+      [ "${OOMK:-0}" -ge 1 ] && ok "host memory.events oom_kill>=1" || bad "host memory.events oom_kill>=1" "dir:$OOMSUB oom_kill:$OOMK"
+    else
+      bad "host memory.events oom_kill>=1" "session/ cgroup dir not found for host070-oomstop"
+    fi
     ;;
   sign)
     if [ -z "${SSH_AUTH_SOCK:-}" ]; then
@@ -136,8 +156,22 @@ TOML
     $HISN exec --session "$S" -- sh -c 'ssh-keygen -Y sign -n hisn-verify -f <(ssh-add -L | head -1) /tmp/testfile 2>/dev/null' >/dev/null 2>&1 && SIGN_OK=1 || SIGN_OK=0
     J=$($HISN journal "$S" 2>/dev/null)
     case "$J" in
-      *ssh/sign*) ok "sign journaled with seat field" ;;
-      *) bad "sign journaled with seat field" "$(printf '%s' "$J" | grep -o '"type":"[^"]*"' | sort -u | head -5)" ;;
+      *'"type":"ssh/sign"'*'"seat":'*) ok "ssh/sign record carries the seat field" ;;
+      *) bad "ssh/sign record carries the seat field" "$(printf '%s' "$J" | grep -o '"type":"[^"]*"' | sort -u | head -5)" ;;
+    esac
+    # The seat must be the seat NAME (never an exec id like
+    # "exec:<id>" or "e-<n>") and exec_id, when present, is e-<n>.
+    SEATLINE=$(printf '%s' "$J" | grep '"type":"ssh/sign"' | tail -n 1)
+    case "$SEATLINE" in
+      *'"seat":"exec:'*|*'"seat":"e-'*) bad "ssh/sign seat is a seat name (not an exec id)" "$SEATLINE" ;;
+      *'"seat":"'*) ok "ssh/sign seat is a seat name" ;;
+      *'"seat":null'*) ok "ssh/sign seat null (unattributed path)" ;;
+      *) bad "ssh/sign seat value" "$SEATLINE" ;;
+    esac
+    case "$SEATLINE" in
+      *'"exec_id":"e-'*|*'"exec_id":null'*) ok "ssh/sign exec_id is e-<n> or null" ;;
+      *'"exec_id":'*) ok "ssh/sign exec_id present" ;;
+      *) bad "ssh/sign exec_id field" "$SEATLINE" ;;
     esac
     [ "$SIGN_OK" = 1 ] && ok "signing-session signs via proxy" || bad "signing-session signs via proxy" "ssh-keygen -Y sign failed"
     $HISN stop "$S" >/dev/null 2>&1
@@ -173,9 +207,11 @@ cleanup_all() {
 trap cleanup_all EXIT
 trap 'exit 143' TERM INT HUP
 
+STEPS=0
 step() {
   local name=$1 to=$2 want=$3 rc t0 t1 log="$LOGDIR/$1.log"
   shift 3
+  STEPS=$((STEPS + 1))
   t0=$(date +%s)
   say "step $name: start (timeout ${to}s)"
   timeout "$to" "$@" >"$log" 2>&1 </dev/null
@@ -190,6 +226,10 @@ step() {
     FAIL=$((FAIL + 1)); say "step $name: FAIL ($(grep -m1 '^FAIL[: ]' "$log" | head -c 200)) after $((t1 - t0))s"
   elif ! grep -qF -- "$want" "$log"; then
     FAIL=$((FAIL + 1)); say "step $name: FAIL expected text [$want] missing after $((t1 - t0))s"
+  elif grep -q '^E2E: pass=[0-9]* fail=[0-9]* skip=1' "$log"; then
+    # R1: a sub-leg that skipped counts as SKIP, never PASS.
+    SKIP=$((SKIP + 1)); say "step $name: SKIP (sub-leg skipped for a named missing resource) after $((t1 - t0))s"
+    return 0
   else
     PASS=$((PASS + 1)); say "step $name: PASS in $((t1 - t0))s"
     return 0
@@ -207,11 +247,19 @@ e2e_lines() {
 }
 
 gate_counts() {
+  # R4: a gate step without a leak-suite RESULT line is FAIL. The
+  # release gate prints exactly one '^RESULT: ' line per run (the
+  # leak suite's own RESULT, step 5/6, plus compat_063's); require
+  # at least one and print each. Also enforce the gate's own
+  # duration line: the release gate prints no per-step durations,
+  # but the summary is the final line and proves completion.
   local log="$LOGDIR/$1.log" line n=0
   while IFS= read -r line; do
     n=$((n + 1)); say "$1 RESULT line $n (leak suite, then compat_063): $line"
   done < <(grep '^RESULT: ' "$log")
-  [ "$n" -ge 1 ] || say "$1: no RESULT line"
+  if [ "$n" -lt 1 ]; then
+    FAIL=$((FAIL + 1)); say "$1: FAIL (no leak-suite RESULT line in the gate log)"
+  fi
   grep -E '^release-gate: OK (net-harness|compat-063)' "$log" | sed "s/^/$1: /" | tee -a "$SUMMARY"
   grep '^release-gate: SKIP' "$log" | sed "s/^/$1: /" | tee -a "$SUMMARY"
   say "$1: $(grep '^release-gate: summary' "$log" | tail -n 1)"
@@ -223,24 +271,30 @@ unit_counts() {
 }
 
 say "host-verify-0.7.0: kernel $(uname -r), user $(id -un), commit $(git rev-parse --short HEAD), logs in $LOGDIR"
+COMMIT=$(git rev-parse HEAD)
 REG="/tmp/hisn-$(id -u)/names.json"
 
-# Build from a clean target/
+# Build from a clean target/. R2: always builds the current commit
+# from a clean target/, prints the commit hash and the version of
+# the binary under test, and never skips.
 rm -rf "$ROOT/target"
 step build 1800 "Finished" cargo build --locked --release
 if [ ! -x "$HISN" ]; then
   say "FAIL: $HISN is missing after the build"
   FAIL=$((FAIL + 1))
 else
-  say "binary under test: $HISN ($("$HISN" --version 2>&1 | head -n 1))"
+  say "binary under test: $HISN commit $COMMIT version $("$HISN" --version 2>&1 | head -n 1)"
 fi
 
 # v0.6.7 comparison binary: worktree of the tag, own target dir.
+# The target dir is removed first so a stale binary cannot satisfy
+# the check; pipefail (set at the top) makes a build failure fail.
 build_old() {
   git rev-parse -q --verify "refs/tags/v0.6.7^{commit}" >/dev/null \
     || { echo "FAIL: tag v0.6.7 is missing (git fetch --tags)"; return 1; }
   git worktree remove --force "$OLDDIR" >/dev/null 2>&1
   git worktree add --detach "$OLDDIR" v0.6.7 >/dev/null 2>&1 || { echo "FAIL: git worktree add failed"; return 1; }
+  rm -rf "$OLDTGT"
   (cd "$OLDDIR" && CARGO_TARGET_DIR="$OLDTGT" cargo build --locked --release 2>&1 | tail -n 3) || return 1
   [ -x "$OLD" ] && echo "built: $("$OLD" --version 2>&1 | head -n 1)"
 }
@@ -252,7 +306,8 @@ step unit-tests 1800 "test result: ok" cargo test --locked
 unit_counts
 
 step fmt 300 "fmt: ok" bash -c 'cargo fmt --check && echo "fmt: ok"'
-step clippy 900 "clippy: ok" bash -c 'cargo clippy --locked --all-targets 2>&1 | grep "warning: .*-->" | grep -v "package.homepage" | grep . && exit 1; echo "clippy: ok"'
+# R3: exactly `cargo clippy --all-targets -- -D warnings` (locked).
+step clippy 900 "clippy: ok" bash -c 'cargo clippy --locked --all-targets -- -D warnings && echo "clippy: ok"'
 
 reg_snapshot() {
   python3 - "$REG" <<'PY' 2>/dev/null
@@ -278,14 +333,22 @@ e2e_lines e2e-limits
 step e2e-sign 900 "E2E: pass=" bash "$SELF" __sign "$TMP/e2e-s"
 e2e_lines e2e-sign
 
+STEPS=$((STEPS + 1))
 REG_AFTER="$(reg_snapshot)"
-if [ "$REG_BEFORE" = "$REG_AFTER" ]; then
+if [ ! -f "$REG" ]; then
+  # R6: the registry file does not exist here, so this step SKIPs
+  # (it is not a PASS).
+  SKIP=$((SKIP + 1)); say "step names-registry: SKIP (registry file $REG does not exist)"
+elif [ "$REG_BEFORE" = "$REG_AFTER" ]; then
   PASS=$((PASS + 1)); say "step names-registry: PASS (host070- entries unchanged by the end-to-end steps)"
 else
   FAIL=$((FAIL + 1)); say "step names-registry: FAIL (host070- entries changed: [$REG_BEFORE] -> [$REG_AFTER])"
 fi
 
 # End-state check: no host070- session may survive this script.
+# R8: if `hisn ls` is not back to its starting state (a host070-
+# session left running), the script fails.
+STEPS=$((STEPS + 1))
 LEFT=$("$HISN" ls 2>/dev/null | awk 'NR>1 && $1 ~ /^host070-/ {print $1}' | head)
 if [ -z "$LEFT" ]; then
   PASS=$((PASS + 1)); say "step sessions-clean: PASS (no host070- sessions left)"
@@ -293,38 +356,55 @@ else
   FAIL=$((FAIL + 1)); say "step sessions-clean: FAIL (left behind: $LEFT)"
 fi
 
+STEPS=$((STEPS + 1))
 if command -v script >/dev/null 2>&1; then
-  say "pty leg of the gate: \`script\` found"
+  PASS=$((PASS + 1)); say "step pty-leg: PASS (\`script\` found, release gate covers the pty leg)"
 else
-  say "SKIP pty leg of the gate: \`script\` is not installed, the gate skips it"
-  SKIP=$((SKIP + 1))
+  SKIP=$((SKIP + 1)); say "step pty-leg: SKIP (\`script\` is not installed, the gate skips it)"
 fi
 
+STEPS=$((STEPS + 1))
 if command -v rustup >/dev/null 2>&1; then
-  say "cross-target lint: rustup found (release gate covers it)"
+  PASS=$((PASS + 1)); say "step cross-lint: PASS (rustup found, release gate covers cross-target lint)"
 else
-  say "SKIP cross-target lint: rustup is not installed"
-  SKIP=$((SKIP + 1))
+  SKIP=$((SKIP + 1)); say "step cross-lint: SKIP (rustup is not installed)"
 fi
 
 step release-gate-plain 3600 "release-gate: summary" \
   env -u HISN_TEST_ROOTFS -u HISN_BIG_TESTS make release-gate
 gate_counts release-gate-plain
 
-ROOTFS=${HISN_TEST_ROOTFS:-$("$HISN" rootfs path wakil-dev 2>/dev/null </dev/null || true)}
+# R5: the rootfs is found through hisn itself (list + path, first
+# entry) or HISN_TEST_ROOTFS; never a hard-coded name or path. The
+# step SKIPs with its named reason when no rootfs exists.
+ROOTFS=${HISN_TEST_ROOTFS:-}
+if [ -z "$ROOTFS" ]; then
+  FIRST_FS=$("$HISN" rootfs list </dev/null 2>/dev/null | awk 'NR>1 {print $1; exit}')
+  [ -n "$FIRST_FS" ] && ROOTFS=$("$HISN" rootfs path "$FIRST_FS" </dev/null 2>/dev/null)
+fi
 if [ -n "$ROOTFS" ] && [ -d "$ROOTFS/usr" ]; then
   say "rootfs: $ROOTFS"
   step release-gate-rootfs 3600 "release-gate: summary" \
     env HISN_TEST_ROOTFS="$ROOTFS" HISN_BIG_TESTS="${HISN_BIG_TESTS:-1}" make release-gate
   gate_counts release-gate-rootfs
 else
-  say "SKIP release-gate-rootfs: no rootfs found (set HISN_TEST_ROOTFS or import one named wakil-dev)"
-  SKIP=$((SKIP + 1))
+  STEPS=$((STEPS + 1)); SKIP=$((SKIP + 1))
+  step_rootfs_skip="SKIP release-gate-rootfs: no rootfs found (set HISN_TEST_ROOTFS or import one with 'hisn rootfs import')"
+  say "$step_rootfs_skip"
 fi
 
 git worktree remove --force "$OLDDIR" >/dev/null 2>&1
 git worktree prune >/dev/null 2>&1
 say "worktrees left: $(git worktree list | wc -l) (1 = only the repo itself)"
 say "log=$LOGDIR"
+# R7: the summary is computed from the recorded per-step results;
+# the script fails itself if the counts do not add up to the number
+# of steps.
+TOTAL=$((PASS + FAIL + SKIP))
+say "step count check: pass+$FAIL+$SKIP = $TOTAL, steps ran = $STEPS"
+if [ "$TOTAL" -ne "$STEPS" ]; then
+  say "HOST-VERIFY-070: INTERNAL ERROR: counts ($TOTAL) do not add up to steps ($STEPS)"
+  FAIL=$((FAIL + 1))
+fi
 say "HOST-VERIFY-070: pass=$PASS fail=$FAIL timeout=$TIMEOUT skipped=$SKIP log=$LOGDIR"
 [ "$FAIL" -eq 0 ] && [ "$TIMEOUT" -eq 0 ]

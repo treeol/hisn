@@ -3977,6 +3977,7 @@ fn run_limits_scoped(
     // its inherited copy).
     let line = read_line_from(&hs_read);
     drop(hs_read);
+    let mut timed_out = false;
     let first = line.lines().next().unwrap_or("").trim().to_owned();
     // The user's own --ready-fd (if any) is forwarded on success:
     // the handshake fd *is* the inner supervisor's ready fd
@@ -4020,12 +4021,26 @@ fn run_limits_scoped(
     }
     drop(lock);
     drop(err_write);
-    // Handshake error, or EOF (child exited before ready). Reap
-    // the child so we do not leave a zombie (bounded), then drain
-    // systemd-run's stderr spool (bounded, first line) so the
-    // error detail is part of E_LIMITS_UNAVAILABLE (plan §3).
+    // Handshake error, or EOF (child exited before ready) — or a
+    // TIMEOUT (no line in 30 s). On timeout the systemd-run child
+    // is still alive and so is any inner supervisor it started;
+    // leaving it would create a live session after the caller was
+    // told the start failed (125). Kill the child and stop its
+    // scope so a failed start never leaves a session behind.
+    timed_out = line.is_empty();
+    if timed_out {
+        crate::limits::cleanup_failed_start(&unit);
+    }
+    // SAFETY: signal our own child.
+    unsafe {
+        libc::kill(child, libc::SIGKILL);
+    }
+    // Reap the child so we do not leave a zombie (bounded), then
+    // drain systemd-run's stderr spool (bounded, first line) so
+    // the error detail is part of E_LIMITS_UNAVAILABLE (plan §3).
     let mut st = 0;
-    // SAFETY: waitpid on our own child, non-blocking.
+    // SAFETY: waitpid on our own child, non-blocking; the child
+    // was SIGKILLed above, so it is reaped on the next tick.
     unsafe { libc::waitpid(child, &mut st, libc::WNOHANG) };
     let _detail = drain_first_line(&err_read);
     drop(err_read);

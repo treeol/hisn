@@ -344,12 +344,12 @@ TERM/INT/HUP that the supervisor itself took (sender unknown).
 | `stop-request` | `hisn stop` (state `stopping` or `stopped`) |
 | `command-signal` | the command was killed by a signal: the status is `128+N` (init folds the signal into the exit code, as `hisn run` does), reported with `signal` and `signal_name`; a program that itself exits 129..192 is indistinguishable |
 | `command-exit` | the command exited (`exit_code`) |
-| `oom` | init's own exit is consistent with the OOM killer having killed it (0.7.0, limits sessions only; the status is `137`; a workload OOM by itself is journaled as `limits/oom` and reported via `oom_kill_delta`, it does not change the stop cause) |
-| `init-lost` | no exit status could be read, or init itself died by a signal |
+| `oom` | init was killed by SIGKILL with `oom_kill` having increased at the death window (0.7.0, limits sessions only; the status is `137`) — an override of `init-lost`, which would otherwise be the cause for a signal-killed init; a workload OOM by itself is journaled as `limits/oom` and reported via `oom_kill_delta`, it does not change the stop cause |
+| `init-lost` | no exit status could be read, or init itself died by a signal (other than the `oom` case above) |
 
 Also `duration_ms` and, when `memory.events` is readable, `oom_kill_delta` (the
-OOM kills in the supervisor's cgroup since start; absent when unreadable, and
-only meaningful with one cgroup per session). A supervisor killed with SIGKILL
+OOM kills in the session's `session/` cgroup since start; absent when
+unreadable, and only meaningful with one cgroup per session). A supervisor killed with SIGKILL
 or a host that loses power writes no record; the session then shows as
 `crashed` in `ls --json`. A limits session also carries `limits/applied`
 (spec: memory/swap bytes, cpu_quota (µs per 100000 µs), pids, scope unit, placement path)

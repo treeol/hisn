@@ -24,14 +24,19 @@ Key properties:
 - **No-limits path unchanged.** When no limits are set, the session
   runs exactly as in 0.6.7: no scope, no cgroup namespace, no new
   journal records.
-- **Execs see the session's cgroup view.** When limits are active,
-  every workload (execs, detached execs, in-sandbox services, and
-  the main command alike) enters a private cgroup namespace
-  (`CLONE_NEWCGROUP` unshared in `child_c` — we cannot `setns`
-  into init's namespace; the fork userns returns EPERM) rooted at
-  `session/`, and is placed in `session/` (clone3 primary,
-  self-move fallback), so `/proc/self/cgroup` reads exactly
-  `0::/` inside the sandbox. Nothing inside the sandbox can write
+- **Workloads see the session's cgroup view.** When limits are
+  active, every workload enters its own private cgroup namespace
+  rooted at `session/` and reads exactly `0::/` in
+  `/proc/self/cgroup`. Mechanically: execs and services unshare
+  `CLONE_NEWCGROUP` in `child_c` (after placement in `session/`
+  via clone3 primary, self-move fallback); the main command is
+  placed in `session/` by init, which then unshares its own
+  `CLONE_NEWCGROUP` (`init.rs`). The pre-opened namespace fd
+  cannot be reused: it was opened before init's unshare, so
+  `setns(CLONE_NEWCGROUP)` into it fails with EPERM (it pins the
+  host namespace, owned by the initial user namespace, and
+  `child_c` lacks CAP_SYS_ADMIN there). Nothing inside the
+  sandbox can write
   `memory.max` or `cgroup.procs` of `session/`, `supervisor/`, or
   the scope.
 - **Watchers.** The supervisor watches `memory.events` (OOM kills,

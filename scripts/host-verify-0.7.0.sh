@@ -79,8 +79,10 @@ __limits | __sign | __e2e067)
       echo "E2E: pass=$P fail=$F skip=1"
       exit 0
     fi
-    rm -f "$CWD/lim.toml"
-    cat > "$CWD/lim.toml" <<'TOML'
+    # The profile must NOT lie under the session cwd
+    # (E_PROFILE_UNTRUSTED): it lives in $W/profile/ instead.
+    mkdir -p "$W/profile"
+    cat > "$W/profile/lim.toml" <<'TOML'
 version = "hisn-profile/v1"
 [policy]
 version = "hisn-policy/v1"
@@ -89,7 +91,7 @@ memory = "1G"
 cpus = 1
 pids = 128
 TOML
-    S="host070-lim"; $HISN run --session-id "$S" --profile "$CWD/lim.toml" -- sleep 60 &
+    S="host070-lim"; $HISN run --session-id "$S" --profile "$W/profile/lim.toml" -- sleep 60 &
     T=$!
     for _ in $(seq 1 30); do $HISN exec --session "$S" -- true 2>/dev/null && break; sleep 1; done
     V=$($HISN exec --session "$S" -- sh -c 'cat /proc/self/cgroup' 2>/dev/null)
@@ -111,9 +113,9 @@ PY
     sleep 2
     J2=$($HISN journal "$S" 2>/dev/null)
     case "$J2" in *"limits/oom"*) ok "OOM journaled after exec exceeds 1G limit touches";; *) bad "OOM journaled after exec exceeds 1G limit touches" "$(printf '%s' "$J2" | grep -o 'limits/oom' | wc -l)";; esac
-    $HISN stop "$S" >/dev/null 2>&1; S="host070-pids"; $HISN run --session-id "$S" --pids 32 -- sh -c 'while :; do sleep 1 & done; wait' &
+    $HISN stop "$S" >/dev/null 2>&1; S="host070-pids"; $HISN run --session-id "$S" --pids 32 -- sh -c 'yes > /dev/null' &
     for i in 1 2 3 4 5; do $HISN exec --session "$S" -- true 2>/dev/null && break; sleep 1; done
-    $HISN exec --session "$S" -- sh -c 'for i in $(seq 1 60); do sleep 30 & done; wait' >/dev/null 2>&1 &
+    $HISN exec --session "$S" -- sh -c 'for i in $(seq 1 200); do sleep 30 & done; wait' >/dev/null 2>&1 &
     sleep 2
     P2=$($HISN journal "$S" 2>/dev/null | grep -o 'limits/pids-max' | wc -l)
     [ "$P2" -ge 1 ] && ok "pids.max fork loop stops at max" || bad "pids.max fork loop stops at max" "events:$P2"

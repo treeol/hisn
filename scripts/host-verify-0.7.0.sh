@@ -79,8 +79,9 @@ __limits | __sign | __e2e067)
       echo "E2E: pass=$P fail=$F skip=1"
       exit 0
     fi
-    # The profile must NOT lie under the session cwd
-    # (E_PROFILE_UNTRUSTED): it lives in $W/profile/ instead.
+    # The profile must NOT lie under the session cwd or the process
+    # cwd (E_PROFILE_UNTRUSTED): it lives in a sibling dir outside
+    # $CWD, and every run below passes --cwd "$CWD".
     mkdir -p "$W/profile"
     cat > "$W/profile/lim.toml" <<'TOML'
 version = "hisn-profile/v1"
@@ -91,7 +92,7 @@ memory = "1G"
 cpus = 1
 pids = 128
 TOML
-    S="host070-lim"; $HISN run --session-id "$S" --profile "$W/profile/lim.toml" -- sleep 60 &
+    S="host070-lim"; $HISN run --session-id "$S" --cwd "$CWD" --profile "$W/profile/lim.toml" -- sleep 60 &
     T=$!
     for _ in $(seq 1 30); do $HISN exec --session "$S" -- true 2>/dev/null && break; sleep 1; done
     V=$($HISN exec --session "$S" -- sh -c 'cat /proc/self/cgroup' 2>/dev/null)
@@ -113,14 +114,14 @@ PY
     sleep 2
     J2=$($HISN journal "$S" 2>/dev/null)
     case "$J2" in *"limits/oom"*) ok "OOM journaled after exec exceeds 1G limit touches";; *) bad "OOM journaled after exec exceeds 1G limit touches" "$(printf '%s' "$J2" | grep -o 'limits/oom' | wc -l)";; esac
-    $HISN stop "$S" >/dev/null 2>&1; S="host070-pids"; $HISN run --session-id "$S" --pids 32 -- sh -c 'yes > /dev/null' &
+    $HISN stop "$S" >/dev/null 2>&1; S="host070-pids"; $HISN run --session-id "$S" --cwd "$CWD" --pids 32 -- sh -c 'yes > /dev/null' &
     for i in 1 2 3 4 5; do $HISN exec --session "$S" -- true 2>/dev/null && break; sleep 1; done
     $HISN exec --session "$S" -- sh -c 'for i in $(seq 1 200); do sleep 30 & done; wait' >/dev/null 2>&1 &
     sleep 2
     P2=$($HISN journal "$S" 2>/dev/null | grep -o 'limits/pids-max' | wc -l)
     [ "$P2" -ge 1 ] && ok "pids.max fork loop stops at max" || bad "pids.max fork loop stops at max" "events:$P2"
     $HISN stop "$S" >/dev/null 2>&1
-    S="host070-oomstop"; $HISN run --session-id "$S" --memory 128M -- sh -c 'python3 - <<PY
+    S="host070-oomstop"; $HISN run --session-id "$S" --cwd "$CWD" --memory 128M -- sh -c 'python3 - <<PY
 import sys
 m = memoryview(bytearray(400*1024*1024))
 m[0:len(m):4096] = b"\\x00" * len(m[0:len(m):4096])
@@ -159,7 +160,7 @@ version = "hisn-policy/v1"
 [ssh]
 agent = true
 TOML
-    S="host070-sign"; $HISN run --session-id "$S" --profile "$W/profile/sign.toml" -- sleep 60 &
+    S="host070-sign"; $HISN run --session-id "$S" --cwd "$CWD" --profile "$W/profile/sign.toml" -- sleep 60 &
     T=$!
     for _ in $(seq 1 30); do $HISN exec --session "$S" -- true 2>/dev/null && break; sleep 1; done
     KEYS=$($HISN exec --session "$S" -- ssh-add -L 2>/dev/null | wc -l)
@@ -194,7 +195,7 @@ TOML
     $HISN stop "$S" >/dev/null 2>&1
     ;;
   e2e067)
-    S="host070-basic"; $HISN run --session-id "$S" -- sleep 30 &
+    S="host070-basic"; $HISN run --session-id "$S" --cwd "$CWD" -- sleep 30 &
     T=$!
     for _ in $(seq 1 30); do $HISN exec --session "$S" -- true 2>/dev/null && break; sleep 1; done
     [ "$($HISN exec --session "$S" -- echo smoke 2>/dev/null)" = "smoke" ] && ok "basic run/exec/stop (0.6.7 legs still green)" || bad "basic run/exec/stop" ""

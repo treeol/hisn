@@ -21,7 +21,9 @@
 //! set or extract key material.
 
 use std::io::{self, Read, Write};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::FileTypeExt;
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::Arc;
@@ -471,7 +473,13 @@ pub fn bind_proxy_socket(socket_path: &Path) -> Result<UnixListener> {
 
 /// Attribution of one accepted client (0.6.7): the `SO_PEERCRED` pid walked
 /// at accept. Production impl is in the supervisor; tests fake it.
-pub type AttributionFn = Arc<dyn Fn(i32) -> (Attribution, Option<Role>) + Send + Sync>;
+/// The pidfd (Block 4) is handed over alongside the fd so the
+/// supervisor's re-check can pin the peer by pidfd identity rather
+/// than the reusable pid number: `pidfd_alive` decides whether the
+/// attributed process still exists, closing the exit+pid-reuse
+/// window. `None` = `SO_PEERPIDFD` unavailable (kernel < 6.5);
+/// the fallback is the credential walk alone, as documented.
+pub type AttributionFn = Arc<dyn Fn(i32, Option<&std::os::fd::OwnedFd>) -> (Attribution, Option<Role>) + Send + Sync>;
 
 /// Start the accept loop on a bound listener. Spawns a thread that accepts
 /// connections and handles them with filtering. Called **after**
@@ -511,16 +519,45 @@ pub fn spawn_accept_loop(
                     // SO_PEERCRED is fixed at connect time. The proxy socket
                     // is a bind mount (do_forward), so the peer is the real
                     // in-sandbox client.
+                    let fd = std::os::unix::io::AsRawFd::as_raw_fd(&s);
+                    // Block 4: pin the peer by pidfd at accept.
+                    // ENOPROTOOPT/EOPNOTSUPP (kernel < 6.5) ⇒ None:
+                    // the credential walk alone, as documented.
+                    let peer_pidfd = match crate::sys::peer_pidfd(fd) {
+                        Ok(p) => Some(p),
+                        Err(_) => None,
+                    };
                     let (attr, role, resolver) = match &attribute {
                         Some(f) => {
                             let peer_pid =
-                                crate::sys::peer_cred(std::os::unix::io::AsRawFd::as_raw_fd(&s))
-                                    .map(|(p, _)| p)
-                                    .unwrap_or(-1);
-                            let (at, ro) = f(peer_pid);
-                            // Re-check the role per sign from the same walk.
+                                crate::sys::peer_cred(fd).map(|(p, _)| p).unwrap_or(-1);
+                            let (at, ro) = f(peer_pid, peer_pidfd.as_ref());
+                            // Re-check per sign: pidfd liveness
+                            // PLUS the role re-walk (closing the
+                            // walk-time reuse window; the re-walk
+                            // is kept for role re-evaluation).
                             let ff = Arc::clone(f);
-                            let resolver: RoleResolver = Arc::new(move || ff(peer_pid).1);
+                            let pf_raw = peer_pidfd.as_ref().map(|p| p.as_raw_fd());
+                            let resolver: RoleResolver = Arc::new(move || {
+                                if let Some(r) = pf_raw {
+                                    if !crate::sys::pidfd_alive(r) {
+                                        return None;
+                                    }
+                                    // Dup so the OwnedFd we hand over
+                                    // closes its own copy; the
+                                    // original stays with the worker.
+                                    // SAFETY: dup of a valid pidfd.
+                                    let dup = unsafe { libc::dup(r) };
+                                    if dup < 0 {
+                                        return None;
+                                    }
+                                    // SAFETY: dup returned a fresh fd.
+                                    let pf = unsafe { OwnedFd::from_raw_fd(dup) };
+                                    ff(peer_pid, Some(&pf)).1
+                                } else {
+                                    ff(peer_pid, None).1
+                                }
+                            });
                             (at, ro, Some(resolver))
                         }
                         None => (Attribution::unattributed(), None, None),

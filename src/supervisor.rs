@@ -798,6 +798,15 @@ impl Shared {
     pub(crate) fn attribute_sign_client(
         &self,
         peer_pid: i32,
+        pidfd: Option<&std::os::fd::OwnedFd>,
+    ) -> (crate::ssh_agent::Attribution, Option<crate::seats::Role>) {
+        let result = self.walk_attribution(peer_pid);
+        Self::validate_walk_pidfd(pidfd, result)
+    }
+
+    fn walk_attribution(
+        &self,
+        peer_pid: i32,
     ) -> (crate::ssh_agent::Attribution, Option<crate::seats::Role>) {
         use crate::notif::{ProcReader, RealProc};
         let level = RealProc
@@ -902,6 +911,29 @@ impl Shared {
             pid = st.ppid;
         }
         (crate::ssh_agent::Attribution::unattributed(), None)
+    }
+
+    /// After-walk pidfd validation (Block 4, plan §6): run by
+    /// `attribute_sign_client` under the protocol below. If a
+    /// pidfd was pinned at accept and it is dead after the walk,
+    /// the attribution is discarded — the attribution target
+    /// exited during the walk and the pid may have been reused
+    /// for a different process, whose appearance in `exec_seats`
+    /// would otherwise let the dead process's client be blamed
+    /// as the new owner.
+    /// `pidfd: None` (kernel < 6.5, `SO_PEERPIDFD` unsupported)
+    /// is the documented degraded fallback: the credential walk
+    /// alone, exactly as 0.6.7.
+    fn validate_walk_pidfd(
+        pidfd: Option<&std::os::fd::OwnedFd>,
+        result: (crate::ssh_agent::Attribution, Option<crate::seats::Role>),
+    ) -> (crate::ssh_agent::Attribution, Option<crate::seats::Role>) {
+        match pidfd {
+            Some(fd) if !crate::sys::pidfd_alive(std::os::unix::io::AsRawFd::as_raw_fd(fd)) => {
+                (crate::ssh_agent::Attribution::unattributed(), None)
+            }
+            _ => result,
+        }
     }
 
     /// Next request sequence number (supervisor-assigned, never reused).
@@ -6338,7 +6370,7 @@ fn start_control(a: &mut SessionControlArgs<'_>) -> Result<SessionControl> {
         let sign_journal = Some(sj);
         let attr_shared = Arc::clone(&shared);
         let attribute: crate::ssh_agent::AttributionFn =
-            Arc::new(move |peer_pid| attr_shared.attribute_sign_client(peer_pid));
+            Arc::new(move |peer_pid, pidfd| attr_shared.attribute_sign_client(peer_pid, pidfd));
         let _ssh_handle = crate::ssh_agent::spawn_accept_loop(
             listener,
             host_auth_sock,
@@ -6985,6 +7017,60 @@ pub fn client_request(session_arg: &str, req: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     // ---- 0.6.4 A1: detached exec
+
+    /// The `validate_walk_pidfd` protocol, exercised with a real
+    /// child: a pidfd pinned to a still-alive child keeps the
+    /// attribution (covers a detached exec sign); the same child
+    /// after exit (pid may be reused) yields unattributed
+    /// (covers the exit+pid-reuse case: the dead process's client
+    /// is never blamed as the new owner).
+    #[test]
+    fn after_walk_pidfd_validates_attribution() {
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("sleep");
+        let pid = child.id() as i32;
+        // SAFETY: pidfd_open on a live child.
+        let pfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        assert!(pfd >= 0, "pidfd_open failed");
+        // SAFETY: fresh fd from the kernel.
+        let pfd = unsafe { std::os::fd::OwnedFd::from_raw_fd(pfd as i32) };
+        let alive = (
+            crate::ssh_agent::Attribution {
+                seat: Some("alice".into()),
+                exec_id: Some("e-7".into()),
+                attributed: true,
+            },
+            Some(crate::seats::Role::Owner),
+        );
+        // Alive child: kept.
+        let (a, r) = crate::supervisor::Shared::validate_walk_pidfd(Some(&pfd), alive.clone());
+        assert_eq!(a.seat.as_deref(), Some("alice"));
+        assert_eq!(a.exec_id.as_deref(), Some("e-7"));
+        assert!(a.attributed);
+        assert_eq!(r, Some(crate::seats::Role::Owner));
+        // Kill and wait the child; a new process may reuse the pid.
+        let mut child = child;
+        let _ = child.kill();
+        let _ = child.wait();
+        let (a2, r2) = crate::supervisor::Shared::validate_walk_pidfd(Some(&pfd), alive);
+        assert!(!a2.attributed);
+        assert!(a2.seat.is_none() && a2.exec_id.is_none());
+        assert!(r2.is_none());
+        // None = degraded fallback: kept untouched, as 0.6.7.
+        let (a3, r3) = crate::supervisor::Shared::validate_walk_pidfd(
+            None,
+            (
+                crate::ssh_agent::Attribution::unattributed(),
+                None,
+            ),
+        );
+        assert!(!a3.attributed);
+        assert!(r3.is_none());
+        assert!(AsRawFd::as_raw_fd(&pfd) >= 0);
+    }
 
     fn exec_info(detached: Option<DetachedInfo>) -> ExecInfo {
         ExecInfo {

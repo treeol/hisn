@@ -18,8 +18,13 @@ detached limits sessions need linger to survive logout (warned at
 start). Execs, detached execs and in-sandbox services see exactly
 `0::/` in `/proc/self/cgroup` when limits are on. New journal records
 `limits/applied`, `limits/oom` (attributed to the single live workload
-tree when unambiguous), `limits/pids-max`; stop records `cause: "oom"`
-when init is the OOM victim. ssh-agent signing attribution is pinned
+tree when unambiguous; `count` is the cumulative `oom_kill` total from
+`memory.events` for the session, not a per-record delta, so the last
+record per burst is the session total — consumers must not sum
+records), `limits/pids-max`; stop records `cause: "oom"` when init
+is the OOM victim (an unrelated earlier OOM does not flip a later
+unrelated `kill -9`/`exit 137` into `oom` — only an increase at the
+death window counts). ssh-agent signing attribution is pinned
 by `SO_PEERPIDFD` (kernel ≥ 6.5), validated after the `/proc` walk;
 zombies count as dead. `hisn capabilities --json` appends
 `session-limits` as feature #14 (static binary fact, never a probe).

@@ -4667,15 +4667,30 @@ for s in json.load(sys.stdin)["sessions"]:
         *) fail "LIM fail-closed without systemd-run" "rc=$LIM_FC_RC out=[$(printf '%s' "$LIM_FC_OUT" | head -c 200)]" ;;
       esac
       # A failed startup must leave no session directory behind.
-      case "$("$HISN" ls --json 2>/dev/null | python3 -c '
-import json, sys
-for s in json.load(sys.stdin)["sessions"]:
-    if s["id"] == sys.argv[1]:
-        print("present")
-        sys.exit(0)
-' "limfc-$$")" in
-        present) fail "LIM fail-closed leaves no session directory" "limfc-$$ present after failed start" ;;
-        *) pass "LIM fail-closed leaves no session directory" ;;
+      # (Fail open is not allowed: ls failure must fail the case.)
+      LIMFC_LS=$("$HISN" ls --json 2>/dev/null || echo LS-ERR)
+      case "$LIMFC_LS" in
+        *LS-ERR*) fail "LIM fail-closed leaves no session directory" "ls --json failed" ;;
+        *limfc-$$*)
+          if [ -e "${XDG_STATE_HOME:-$HOME/.local/state}/hisn/limfc-$$" ] || [ -e "/tmp/hisn-${lim-$$}" ]; then
+            fail "LIM fail-closed leaves no session directory" "limfc-$$ present in ls output and on disk"
+          else
+            fail "LIM fail-closed leaves no session directory" "limfc-$$ present in ls output"
+          fi
+          ;;
+        *)
+          # Also check the filesystem: a half-written dir `ls` hides must not be there.
+          DIR_HIT=0
+          for root in "${XDG_RUNTIME_DIR:-}" "${XDG_STATE_HOME:-}"; do
+            [ -n "$root" ] && [ -d "$root/limfc-$$" ] && DIR_HIT=1
+            [ -n "$root" ] && [ -d "$root/hisn/limfc-$$" ] && DIR_HIT=1
+          done
+          if [ "$DIR_HIT" = 1 ]; then
+            fail "LIM fail-closed leaves no session directory" "limfc-$$ dir on disk"
+          else
+            pass "LIM fail-closed leaves no session directory"
+          fi
+          ;;
       esac
       # Stop: no hisn scope is left behind. The scope only ends
       # when its cgroup empties (teardown is asynchronous), so

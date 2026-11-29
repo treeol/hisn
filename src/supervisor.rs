@@ -5402,10 +5402,10 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
     // they are joined before `run_session` returns.
     let watcher_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let last_oom_kill: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(oom_baseline));
-    /// (total, when) of the last watcher-observed oom_kill increase.
-    /// The stop-cause rule uses this to decide whether the most
-    /// recent kill explains the death (plan §4: rule on the re-read
-    /// against the last observed count, not "since start").
+    // (total, when) of the last watcher-observed oom_kill increase.
+    // The stop-cause rule uses this to decide whether the most
+    // recent kill explains the death (plan §4: rule on the re-read
+    // against the last observed count, not "since start").
     let oom_last_increase: Arc<Mutex<Option<(u64, std::time::Instant)>>> =
         Arc::new(Mutex::new(None));
     let watchers: Vec<thread::JoinHandle<()>> = if let Some(cg) = &session_cgroup_fd {
@@ -5614,13 +5614,14 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
         // stops that explain a SIGKILL/137 follow a reap within
         // milliseconds. An increase hours ago (unrelated exec OOM)
         // must not flip the cause: the old sticky flag did.
-        let recent_increase = oom_last_increase
+        let last_increase_age = oom_last_increase
             .lock()
             .expect("oom increase")
-            .is_some_and(|(_, at)| at.elapsed() <= std::time::Duration::from_secs(1));
+            .map(|(_, at)| at.elapsed());
+        let oom_seen = oom_increase_explains_stop(re_read_increased, last_increase_age);
         oom_cause(
             relay.detail,
-            re_read_increased || recent_increase,
+            oom_seen,
             stop_requested,
             idle_expired_after.is_some(),
             !relay.signals.is_empty(),
@@ -5721,6 +5722,24 @@ fn oom_cause(
             detail,
         )
     }
+}
+
+/// Whether an oom_kill increase explains a stop at exit time
+/// (Gate F re-check: the rule was inline in `run_session`,
+/// untested). `re_read_increased`: the synchronous re-read at
+/// record time rose vs the last observed count. `last_increase_age`:
+/// the watcher's last journaled increase, which covers the case
+/// where the watcher ticked between init's death and its reap
+/// (delta zero but the kill is inside the journaled record).
+/// A kill journaled long before the stop must not flip the
+/// cause: the old sticky flag did (exec OOM at minute 1, then
+/// `kill -9` at hour 3 → wrongly `cause: "oom"`).
+fn oom_increase_explains_stop(
+    re_read_increased: bool,
+    last_increase_age: Option<std::time::Duration>,
+) -> bool {
+    re_read_increased
+        || last_increase_age.is_some_and(|age| age <= std::time::Duration::from_secs(1))
 }
 
 /// Phase `prepare` (file part): write the resolved policy, `risk.json`,
@@ -8288,6 +8307,33 @@ mod tests {
             super::oom_cause(Some(Code(0)), true, false, false, false),
             "command-exit"
         );
+    }
+
+    #[test]
+    fn oom_increase_recency_window() {
+        use std::time::Duration;
+        // The re-read delta wins when it exists (fast foreground
+        // OOM within one watcher tick).
+        assert!(super::oom_increase_explains_stop(true, None));
+        // Watcher tick between death and reap: no new delta, but
+        // a kill within the window explains the death.
+        assert!(super::oom_increase_explains_stop(
+            false,
+            Some(Duration::from_millis(200))
+        ));
+        // Boundary: exactly 1 s still explains.
+        assert!(super::oom_increase_explains_stop(
+            false,
+            Some(Duration::from_secs(1))
+        ));
+        // An OOM hours ago must not flip a later unrelated
+        // kill-9 into `cause: "oom"` (Gate F false positive —
+        // the sticky flag did this).
+        assert!(!super::oom_increase_explains_stop(
+            false,
+            Some(Duration::from_secs(3600))
+        ));
+        assert!(!super::oom_increase_explains_stop(false, None));
     }
 
     #[test]

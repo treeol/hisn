@@ -76,19 +76,19 @@ TOML
     for _ in $(seq 1 30); do $HISN exec --session "$S" -- true 2>/dev/null && break; sleep 1; done
     V=$($HISN exec --session "$S" -- sh -c 'cat /proc/self/cgroup' 2>/dev/null)
     [ "$V" = "0::/" ] && ok "every workload reads exactly 0::/ (exec)" || bad "every workload reads exactly 0::/ (exec)" "$V"
-    W=$($HISN exec --session "$S" -- sh -c 'echo x > /sys/fs/cgroup/memory.max; echo rc:$?' 2>/dev/null)
+    W=$($HISN exec --session "$S" -- sh -c 'echo max > /sys/fs/cgroup/memory.max; echo rc:$?' 2>/dev/null)
     case "$W" in *rc:0) bad "sandbox cannot write memory.max (write succeeded!)" "$W";; *rc:*) ok "sandbox cannot write memory.max (errno $W)";; *) bad "sandbox cannot write memory.max" "$W";; esac
     J=$($HISN journal "$S" 2>/dev/null)
     case "$J" in *"limits/applied"*) ok "journal carries limits/applied (spawn_path)";; *) bad "journal carries limits/applied" "$(printf '%s' "$J" | grep limits/ | head -c 200)";; esac
     OP=$($HISN exec --session "$S" -- sh -c 'python3 - <<PY
 import sys
-m = memoryview(bytearray(300*1024*1024))
+m = memoryview(bytearray(400*1024*1024))
 m[0:len(m):4096] = b"\\x00" * len(m[0:len(m):4096])
 PY
 ' 2>/dev/null)
     sleep 2
     J2=$($HISN journal "$S" 2>/dev/null)
-    case "$J2" in *"limits/oom"*) ok "OOM journaled after exec pressure";; *) bad "OOM journaled after exec pressure" "$(printf '%s' "$J2" | grep -o 'limits/oom' | wc -l)";; esac
+    case "$J2" in *"limits/oom"*) ok "OOM journaled after exec exceeds 1G limit touches";; *) bad "OOM journaled after exec exceeds 1G limit touches" "$(printf '%s' "$J2" | grep -o 'limits/oom' | wc -l)";; esac
     $HISN stop "$S" >/dev/null 2>&1; S="host070-pids"; $HISN run --session-id "$S" --pids 32 -- sh -c 'while :; do sleep 1 & done; wait' &
     for i in 1 2 3 4 5; do $HISN exec --session "$S" -- true 2>/dev/null && break; sleep 1; done
     $HISN exec --session "$S" -- sh -c 'for i in $(seq 1 60); do sleep 30 & done; wait' >/dev/null 2>&1 &
@@ -104,7 +104,10 @@ PY
 ' &
     T=$!; wait $T 2>/dev/null; RC=$?
     J3=$($HISN journal "$S" 2>/dev/null)
-    case "$J3" in *"cause"*oom*) ok "stop cause oom (init killed)";; *) bad "stop cause oom (init killed)" "rc:$RC journal:$(printf '%s' "$J3" | grep -o '\\"cause\\":\\"[^\\"]*\\"' | tail -2)";; esac
+    case "$J3" in
+      *"\"cause\":\"oom\""*) ok "stop cause oom (init killed)";;
+      *) bad "stop cause oom (init killed)" "rc:$RC stop:$(printf '%s' "$J3" | grep -o '"cause":"[^"]*"' | tail -1)" ;;
+    esac
     ;;
   sign)
     if [ -z "${SSH_AUTH_SOCK:-}" ]; then
@@ -122,13 +125,21 @@ TOML
     S="host070-sign"; $HISN run --session-id "$S" --profile "$CWD/sign.toml" -- sleep 60 &
     T=$!
     for _ in $(seq 1 30); do $HISN exec --session "$S" -- true 2>/dev/null && break; sleep 1; done
+    KEYS=$($HISN exec --session "$S" -- ssh-add -L 2>/dev/null | wc -l)
+    if [ "$KEYS" -eq 0 ]; then
+      echo "INFO  agent has no keys enrolled; sign leg skips"
+      $HISN stop "$S" >/dev/null 2>&1
+      echo "E2E: pass=$P fail=$F skip=1"
+      exit 0
+    fi
+    # Sign through the agent proxy (a real sign, not just a list):
+    $HISN exec --session "$S" -- sh -c 'ssh-keygen -Y sign -n hisn-verify -f <(ssh-add -L | head -1) /tmp/testfile 2>/dev/null' >/dev/null 2>&1 && SIGN_OK=1 || SIGN_OK=0
     J=$($HISN journal "$S" 2>/dev/null)
     case "$J" in
       *ssh/sign*) ok "sign journaled with seat field" ;;
       *) bad "sign journaled with seat field" "$(printf '%s' "$J" | grep -o '"type":"[^"]*"' | sort -u | head -5)" ;;
     esac
-    
-    $HISN exec --session "$S" -- sh -c 'ssh-add -l >/dev/null 2>&1; echo ok' >/dev/null 2>&1 && ok "signing-session runs" || bad "signing-session runs" ""
+    [ "$SIGN_OK" = 1 ] && ok "signing-session signs via proxy" || bad "signing-session signs via proxy" "ssh-keygen -Y sign failed"
     $HISN stop "$S" >/dev/null 2>&1
     ;;
   e2e067)
@@ -275,7 +286,7 @@ else
 fi
 
 # End-state check: no host070- session may survive this script.
-LEFT=$("$HISN" ls 2>/dev/null | awk 'NR>1 {print $1}' | grep '^host070-' | head)
+LEFT=$("$HISN" ls 2>/dev/null | awk 'NR>1 && $1 ~ /^host070-/ {print $1}' | head)
 if [ -z "$LEFT" ]; then
   PASS=$((PASS + 1)); say "step sessions-clean: PASS (no host070- sessions left)"
 else

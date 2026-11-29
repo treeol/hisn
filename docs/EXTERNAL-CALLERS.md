@@ -352,9 +352,10 @@ OOM kills in the supervisor's cgroup since start; absent when unreadable, and
 only meaningful with one cgroup per session). A supervisor killed with SIGKILL
 or a host that loses power writes no record; the session then shows as
 `crashed` in `ls --json`. A limits session also carries `limits/applied`
-(memory/swap/cpu/pids bytes, scope unit, placement path) and, when the
-watchers fire, `limits/oom` (`count` total, `exec_id`, `attributed`) and
-`limits/pids-max` records.
+(spec: memory/swap bytes, cpu.fraction, pids, scope unit, placement path)
+and, when the watchers fire, `limits/oom` (`count` is the cumulative
+`oom_kill` total, `exec_id`, `attributed` — consumers must not sum
+records) and `limits/pids-max` records.
 
 ## Open mode
 

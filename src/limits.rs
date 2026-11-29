@@ -935,15 +935,18 @@ pub fn counter_delta(before: Option<u64>, after: Option<u64>) -> Option<u64> {
     Some(after?.saturating_sub(before?))
 }
 
-/// The §4 attribution rule, pure: given the list of live
+/// The 4 attribution rule, pure: given the list of live
 /// workload-tree names (main command counts — a lone exec next
-/// to a running main command is *not* blamed) and the exec id
-/// of the (single) exec being considered, returns
-/// `Some(exec_id)` iff exactly one tree is alive in total,
-/// else `None` (unattributed). Unit-tested.
-pub fn attribute_oom(live_trees: &[String], exec_id: Option<&str>) -> Option<String> {
-    if live_trees.len() == 1 {
-        exec_id.map(str::to_owned)
+/// to a running main command is *not* blamed; services and
+/// recently-exited execs are already in the list — see
+/// `live_workload_trees`), returns `Some("e-<n>")` iff exactly
+/// one tree is alive in total AND that tree is an exec, else
+/// `None` (unattributed: a lone main/service is never blamed).
+/// This is the ONLY attribution function: the watcher calls it
+/// and nothing else (Gate B3: a divergent inline copy existed).
+pub fn attribute_oom(live_trees: &[String]) -> Option<String> {
+    if live_trees.len() == 1 && live_trees[0].starts_with("e-") {
+        Some(live_trees[0].clone())
     } else {
         None
     }
@@ -1342,24 +1345,28 @@ mod tests {
     fn oom_attribution_counts_all_workload_trees() {
         // Single live tree + that tree is the exec => attributed.
         assert_eq!(
-            attribute_oom(&["e-7".to_string()], Some("e-7")),
+            attribute_oom(&["e-7".to_string()]),
             Some("e-7".to_string())
         );
         // Main command always counts: a lone exec beside it is not
-        // blamed (plan §4: "The main command always counts").
+        // blamed (plan 4: "The main command always counts").
         assert_eq!(
-            attribute_oom(&["main".to_string(), "e-7".to_string()], Some("e-7")),
+            attribute_oom(&["main".to_string(), "e-7".to_string()]),
             None
         );
         // Service + exec: two trees => unattributed.
         assert_eq!(
-            attribute_oom(&["svc1".to_string(), "e-3".to_string()], Some("e-3")),
+            attribute_oom(&["svc1".to_string(), "e-3".to_string()]),
             None
         );
-        // No exec id to give, even when single-tree.
-        assert_eq!(attribute_oom(&["main".to_string()], None), None);
+        // A lone main command is never blamed (Gate B3: the old
+        // two-arg form returned Some whenever given an exec id,
+        // even with only main alive).
+        assert_eq!(attribute_oom(&["main".to_string()]), None);
+        // A lone service is never blamed.
+        assert_eq!(attribute_oom(&["svc1".to_string()]), None);
         // No trees at all.
-        assert!(attribute_oom(&[], Some("e-1")).is_none());
+        assert!(attribute_oom(&[]).is_none());
     }
 
     #[test]

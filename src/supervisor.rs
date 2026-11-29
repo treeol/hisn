@@ -987,7 +987,11 @@ impl Shared {
         }
         {
             let svcs = self.services.lock().expect("services");
-            let mut names: Vec<String> = svcs.keys().cloned().collect();
+            let mut names: Vec<String> = svcs
+                .values()
+                .filter(|s| s.state != "exited")
+                .map(|s| s.name.clone())
+                .collect();
             names.sort();
             trees.extend(names);
         }
@@ -2166,6 +2170,7 @@ impl Shared {
             );
             g.remove(exec_id);
         }
+        self.note_exec_exit(exec_id);
         if w.entry.snapshot().cause.as_deref() != Some(cause) {
             w.entry.update(|st| st.cause = Some(cause.into()));
         }
@@ -5318,72 +5323,97 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
     // they are joined before `run_session` returns.
     let watcher_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let last_oom_kill: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(oom_baseline));
+    let oom_seen_since: Arc<std::sync::atomic::AtomicBool> =
+        Arc::new(std::sync::atomic::AtomicBool::new(false));
     let watchers: Vec<thread::JoinHandle<()>> = if let Some(cg) = &session_cgroup_fd {
         let has_main = !args.command.is_empty();
+        let memory_watcher = limits.memory_bytes.is_some() || limits.swap_bytes.is_some();
+        let pids_watcher = limits.pids.is_some();
+        let mut handles: Vec<thread::JoinHandle<()>> = Vec::new();
+        if memory_watcher {
         let shared_for_oom = std::sync::Arc::clone(&shared);
         let stop_oom = std::sync::Arc::clone(&watcher_stop);
         let last_oom_clone = std::sync::Arc::clone(&last_oom_kill);
-        let journal_oom = shared.journal.clone_for_engine();
+        let seen_clone = std::sync::Arc::clone(&oom_seen_since);
+        let journal_oom = shared.journal.plain_clone();
         let cg_oom = cg.try_clone().context("duplicating session cgroup fd for oom watcher")?;
         let memory_max = limits.memory_bytes.unwrap_or(0);
-        let oom_handle = thread::spawn(move || {
+        handles.push(thread::spawn(move || {
+            let _ = sig::block(&[
+                libc::SIGTERM,
+                libc::SIGINT,
+                libc::SIGHUP,
+                libc::SIGWINCH,
+                libc::SIGCHLD,
+            ]);
             let mut prev: Option<u64> = *last_oom_clone.lock().expect("last_oom");
-            let mut prev_memory_max = memory_max;
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 if stop_oom.load(std::sync::atomic::Ordering::SeqCst) {
                     break;
                 }
                 let cur = crate::limits::read_oom_kill_fd(&cg_oom);
-                if crate::limits::counter_delta(prev, cur).is_some_and(|d| d > 0) {
-                    let count = cur.unwrap_or(0);
-                    // §4 attribution: count all live workload
-                    // trees in session/ — main command (if any),
-                    // each service, each live exec (from the exec
-                    // table). Exactly one tree alive in total ⇒
-                    // attribute to that tree's exec (if it is an
-                    // exec); otherwise null + false.
-                    let live = shared_for_oom.live_workload_trees(has_main);
-                    // Plan §4: `exec_id: "e-<n>"|null`. A single
-                    // alive tree attributes only when it is an
-                    // exec (the "e-" check); a lone main command
-                    // or service is unattributed. `live_workload_trees`
-                    // already emits execs as "e-<n>".
-                    let exec_id = (live.len() == 1 && live[0].starts_with("e-"))
-                        .then(|| live[0].clone());
-                    let attributed = exec_id.is_some();
-                    journal_oom.limits_oom(count, prev_memory_max, exec_id.as_deref(), attributed);
-                    *last_oom_clone.lock().expect("last_oom") = cur;
+                let d = crate::limits::counter_delta(prev, cur);
+                if cur.is_some() {
                     prev = cur;
                 }
-                prev_memory_max = memory_max;
+                if d.is_some_and(|d| d > 0) {
+                    // 4 attribution via the single tested pure
+                    // function (Gate B3: no divergent inline copy).
+                    let live = shared_for_oom.live_workload_trees(has_main);
+                    let exec_id = crate::limits::attribute_oom(&live);
+                    let attributed = exec_id.is_some();
+                    journal_oom.limits_oom(d.unwrap_or(0), memory_max, exec_id.as_deref(), attributed);
+                    seen_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                    *last_oom_clone.lock().expect("last_oom") = cur;
+                }
             }
-        });
-        let shared_for_pids = std::sync::Arc::clone(&shared);
+        }));
+        }
+        if pids_watcher {
         let stop_pids = std::sync::Arc::clone(&watcher_stop);
-        let journal_pids = shared.journal.clone_for_engine();
+        let journal_pids = shared.journal.plain_clone();
         let cg_pids = cg.try_clone().context("duplicating session cgroup fd for pids watcher")?;
         let pids_max_cfg = limits.pids.unwrap_or(0);
-        let pids_handle = thread::spawn(move || {
+        handles.push(thread::spawn(move || {
+            let _ = sig::block(&[
+                libc::SIGTERM,
+                libc::SIGINT,
+                libc::SIGHUP,
+                libc::SIGWINCH,
+                libc::SIGCHLD,
+            ]);
             let mut prev = crate::limits::read_pids_max_fd(&cg_pids);
-            let mut last_emit = std::time::Instant::now() - std::time::Duration::from_secs(10);
+            let mut last_emit: Option<std::time::Instant> = None;
+            let mut pending: Option<u64> = None;
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 if stop_pids.load(std::sync::atomic::Ordering::SeqCst) {
                     break;
                 }
                 let cur = crate::limits::read_pids_max_fd(&cg_pids);
-                if crate::limits::counter_delta(prev, cur).is_some_and(|d| d > 0) {
+                let d = crate::limits::counter_delta(prev, cur);
+                if cur.is_some() {
                     prev = cur;
-                    if last_emit.elapsed() >= std::time::Duration::from_secs(5) {
-                        journal_pids.limits_pids_max(pids_max_cfg, cur.unwrap_or(0));
-                        last_emit = std::time::Instant::now();
+                }
+                if d.is_some_and(|d| d > 0) {
+                    pending = Some(cur.unwrap_or(0));
+                    let may_emit = last_emit
+                        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5));
+                    if may_emit {
+                        journal_pids.limits_pids_max(pids_max_cfg, pending.take().unwrap_or(0));
+                        last_emit = Some(std::time::Instant::now());
                     }
                 }
             }
-            let _ = &shared_for_pids; // attribution is the memory watcher's.
-        });
-        vec![oom_handle, pids_handle]
+            // Trailing flush: a burst tail inside the 5 s window
+            // is never dropped (Gate B3).
+            if let Some(v) = pending {
+                journal_pids.limits_pids_max(pids_max_cfg, v);
+            }
+        }));
+        }
+        handles
     } else {
         Vec::new()
     };
@@ -5452,31 +5482,21 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
     // The synchronous re-read happens here, after init's exit is
     // known, so the delta vs the last tick is the kill's own
     // contribution (the watcher may not have ticked yet).
-    let cause = if let Some(cg) = &session_cgroup_fd {
-        // Init's SIGKILL exit: `Signal(9)` when init itself died
-        // by the signal, or `Code(137)` when the command died by
-        // SIGKILL and init folded it (`init::decode_status`:
-        // 128 + n) — the empirically observed case on .213
-        // (journal: `command-signal, killed by KILL` with a
-        // `limits/oom` record). The `oom_kill` increase gate is
-        // what distinguishes an OOM kill from a self-inflicted
-        // `kill -9`: no increase, no override.
-        let init_oom_killed = matches!(
-            relay.detail,
-            Some(init::StatusDetail::Signal(9)) | Some(init::StatusDetail::Code(137))
-        );
-        let after = crate::limits::read_oom_kill_fd(cg);
-        let last_seen = *last_oom_kill.lock().expect("last_oom");
-        let oom_increased = crate::limits::counter_delta(last_seen, after)
-            .is_some_and(|d| d > 0);
-        let self_initiated = stop_requested
-            || idle_expired_after.is_some()
-            || !relay.signals.is_empty();
-        if init_oom_killed && oom_increased && !self_initiated {
-            "oom"
-        } else {
-            cause
+    let cause = if session_cgroup_fd.is_some() {
+        // Stop the watchers FIRST (Gate B3 race + ordering):
+        // `oom_seen_since` is final only after the join, and
+        // watcher records precede `session/stop` in the journal.
+        watcher_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        for h in watchers {
+            let _ = h.join();
         }
+        oom_cause(
+            relay.detail,
+            oom_seen_since.load(std::sync::atomic::Ordering::SeqCst),
+            stop_requested,
+            idle_expired_after.is_some(),
+            !relay.signals.is_empty(),
+        )
     } else {
         cause
     };
@@ -5525,13 +5545,9 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
     shared.sync_journal();
 
     // Phase: teardown (host services, in-sandbox services, drain).
-    // Stop the watchers first: their journal records must be in
-    // before the stop record's sync above, and no watcher may
-    // outlive the session cgroup they poll.
-    watcher_stop.store(true, std::sync::atomic::Ordering::SeqCst);
-    for h in watchers {
-        let _ = h.join();
-    }
+    // The watchers were already stopped and joined above (before
+    // the cause computation); their journal records precede
+    // `session/stop` and no watcher outlives the session cgroup.
     teardown_services(&host_pids, &service_handles);
     control::drain(std::time::Duration::from_secs(2));
     // 0.7.0 (plan §3): stop — write 1 to session/cgroup.kill,
@@ -5547,6 +5563,36 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
         code,
         idle_expired_after,
     })
+}
+
+/// The `cause: "oom"` override (plan 4), pure and table-tested
+/// (Gate B3: it was inline in `run_session`, untestable).
+/// Returns `"oom"` iff init died by SIGKILL (`Signal(9)`, or
+/// `Code(137)` — init folds a command's SIGKILL into 128+n,
+/// `init::decode_status`), the OOM watcher saw an `oom_kill`
+/// increase, and the stop was not self-initiated.
+fn oom_cause(
+    detail: Option<init::StatusDetail>,
+    oom_seen: bool,
+    stop_requested: bool,
+    idle_expired: bool,
+    supervisor_signal: bool,
+) -> &'static str {
+    let init_oom_killed = matches!(
+        detail,
+        Some(init::StatusDetail::Signal(9)) | Some(init::StatusDetail::Code(137))
+    );
+    let self_initiated = stop_requested || idle_expired || supervisor_signal;
+    if init_oom_killed && oom_seen && !self_initiated {
+        "oom"
+    } else {
+        crate::supervisor::session_end_cause(
+            idle_expired,
+            supervisor_signal,
+            stop_requested,
+            detail,
+        )
+    }
 }
 
 /// Phase `prepare` (file part): write the resolved policy, `risk.json`,
@@ -7896,6 +7942,34 @@ mod tests {
     fn early_return(guard: FakeGuard) -> Result<()> {
         let _held = guard;
         bail!("simulated early return")
+    }
+
+    #[test]
+    fn oom_cause_table() {
+        use super::init::StatusDetail::{Code, Signal};
+        // OOM kill: folded or direct SIGKILL + seen + not self-initiated.
+        assert_eq!(super::oom_cause(Some(Signal(9)), true, false, false, false), "oom");
+        assert_eq!(super::oom_cause(Some(Code(137)), true, false, false, false), "oom");
+        // No increase observed: no override (a self-inflicted
+        // `kill -9` / `exit(137)` stays command-signal).
+        assert_eq!(super::oom_cause(Some(Signal(9)), false, false, false, false), "init-lost");
+        assert_eq!(
+            super::oom_cause(Some(Code(137)), false, false, false, false),
+            "command-signal"
+        );
+        // Self-initiated stops win even with an OOM kill.
+        assert_eq!(super::oom_cause(Some(Signal(9)), true, true, false, false), "stop-request");
+        assert_eq!(super::oom_cause(Some(Signal(9)), true, false, true, false), "idle-expired");
+        assert_eq!(
+            super::oom_cause(Some(Signal(9)), true, false, false, true),
+            "supervisor-signal"
+        );
+        // A clean exit with an OOM elsewhere in the session is
+        // not `oom` (only SIGKILL deaths are eligible).
+        assert_eq!(
+            super::oom_cause(Some(Code(0)), true, false, false, false),
+            "command-exit"
+        );
     }
 
     #[test]

@@ -474,7 +474,15 @@ impl Journal {
         self.clone_for_engine_with_cap(NET_QUEUE_CAP)
     }
 
-    fn plain_clone(&self) -> Self {
+    /// A plain synchronous handle over the same dir (no NetQueue
+    /// writer thread). For callers that `append` synchronously —
+    /// e.g. the Block 3 watchers: `clone_for_engine` would spawn
+    /// an otherwise-unused writer thread per watcher (Gate B3).
+    pub fn plain_clone(&self) -> Self {
+        self.plain_clone_inner()
+    }
+
+    fn plain_clone_inner(&self) -> Self {
         Self {
             dir: self.dir.clone(),
             session: self.session.clone(),
@@ -1920,9 +1928,12 @@ fn summary_for(rec: &JournalRecord) -> String {
         )),
         "limits/oom" => {
             // Block 3 records; summarised so they are never
-            // "unrecognized" (plan §4). No debug formatting
+            // "unrecognized" (plan 4). No debug formatting
             // (Gate B2: `format!("{:?}")` leaks `{}` into the
             // journal summary, violating the summary invariant).
+            // `exec_id` is the wire key (plan 4); the summary
+            // reads it into the readable line (Gate B3 found
+            // `d.get("exec")`, which never matches).
             let count = d.get("count").and_then(|v| v.as_u64());
             let max = d.get("memory_max").and_then(|v| v.as_u64());
             let mut s = format!(
@@ -1930,16 +1941,20 @@ fn summary_for(rec: &JournalRecord) -> String {
                 count.map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
                 max.map(|m| m.to_string()).unwrap_or_else(|| "?".into())
             );
-            if let Some(exec) = d.get("exec").and_then(|v| v.as_str()) {
+            if let Some(exec) = d.get("exec_id").and_then(|v| v.as_str()) {
                 s.push_str(&format!(" exec {exec}"));
+            } else if d.get("attributed").and_then(|v| v.as_bool()) == Some(false) {
+                s.push_str(" unattributed");
             }
             escape_terminal(&s)
         }
         "limits/pids-max" => {
             let pids = d.get("pids_max").and_then(|v| v.as_u64());
+            let seen = d.get("max_seen").and_then(|v| v.as_u64());
             escape_terminal(&format!(
-                "pids.max reached ({})",
-                pids.map(|p| p.to_string()).unwrap_or_else(|| "?".into())
+                "pids.max reached ({}, seen {})",
+                pids.map(|p| p.to_string()).unwrap_or_else(|| "?".into()),
+                seen.map(|p| p.to_string()).unwrap_or_else(|| "?".into())
             ))
         }
         _ if rec.kind.ends_with("/refused") => {

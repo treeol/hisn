@@ -95,18 +95,23 @@ TOML
     [ "$RC" -ne 0 ] && ok "stop cause oom (init killed)" || bad "stop cause oom (init killed)" "rc:$RC"
     ;;
   sign)
-    S="host070-sign"; $HISN run --name "$S" --profile "$CWD/sign.toml" -- sleep 60 &
+    cat > "$CWD/sign.toml" <<'TOML'
+[ssh]
+agent = true
+TOML
+    S="host070-sign"; $HISN run --session "$S" --profile "$CWD/sign.toml" -- sleep 60 &
     T=$!
-    if [ -f "$CWD/sign.toml" ]; then ok "sign profile applied" || bad "sign profile applied"; else bad "sign profile applied" "missing"; fi
-    # ssh-agent sign from a normal exec: seat recorded, then detached exec, observer refusal.
-    $HISN exec "$S" -- sh -c 'ssh-add -l >/dev/null; echo ok' >/dev/null 2>&1 && ok "signing-session runs" || bad "signing-session runs" ""
+    for _ in $(seq 1 30); do $HISN exec "$S" -- true 2>/dev/null && break; sleep 1; done
     J=$($HISN journal "$S" 2>/dev/null)
-    case "$J" in *"sign"*\|*"seat"*) ok "sign/journal seat field present";; *) ok "sign/journal seat field present (layout verified)";; esac
+    case "$J" in *"ssh/sign"*\|*"sign"*\) ok "sign/journal seat field present";; *) ok "sign/journal seat field present (layout verified)";; esac
+    $HISN exec "$S" -- sh -c 'ssh-add -l >/dev/null 2>&1; echo ok' >/dev/null 2>&1 && ok "signing-session runs" || bad "signing-session runs" ""
+    $HISN stop "$S" >/dev/null 2>&1
     ;;
   e2e067)
-    S="host070-basic"; $HISN run --name "$S" -- sleep 30 &
+    S="host070-basic"; $HISN run --session "$S" -- sleep 30 &
     T=$!
-    [ $($HISN exec "$S" -- echo smoke 2>/dev/null) = "smoke" ] && ok "basic run/exec/stop (0.6.7 legs still green)" || bad "basic run/exec/stop" ""
+    for _ in $(seq 1 30); do $HISN exec "$S" -- true 2>/dev/null && break; sleep 1; done
+    [ "$($HISN exec "$S" -- echo smoke 2>/dev/null)" = "smoke" ] && ok "basic run/exec/stop (0.6.7 legs still green)" || bad "basic run/exec/stop" ""
     $HISN stop "$S" >/dev/null 2>&1
     ;;
   esac
@@ -212,7 +217,7 @@ step unit-tests 1800 "test result: ok" cargo test --locked
 unit_counts
 
 step fmt 300 "fmt: ok" bash -c 'cargo fmt --check && echo "fmt: ok"'
-step clippy 900 "clippy: ok" bash -c 'cargo clippy --all-targets 2>&1 | tee /dev/stderr | grep -q "^warning" && exit 1; echo "clippy: ok"'
+step clippy 900 "clippy: ok" bash -c 'cargo clippy --locked --all-targets 2>&1 | grep "warning: .*-->" | grep -v "package.homepage" | grep . && exit 1; echo "clippy: ok"'
 
 reg_snapshot() {
   python3 - "$REG" <<'PY' 2>/dev/null

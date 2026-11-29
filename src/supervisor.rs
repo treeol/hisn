@@ -3977,7 +3977,6 @@ fn run_limits_scoped(
     // its inherited copy).
     let line = read_line_from(&hs_read);
     drop(hs_read);
-    let mut timed_out = false;
     let first = line.lines().next().unwrap_or("").trim().to_owned();
     // The user's own --ready-fd (if any) is forwarded on success:
     // the handshake fd *is* the inner supervisor's ready fd
@@ -4019,28 +4018,36 @@ fn run_limits_scoped(
     if let Some(p) = &env_tmp {
         let _ = std::fs::remove_file(p);
     }
-    drop(lock);
+    // Handshake error, or EOF (child exited before ready) — or no
+    // line at all (timeout or read error). The launcher KEEPS the
+    // per-id lock until after the cleanup below: releasing it
+    // before `cleanup_failed_start`/`kill` would let a concurrent
+    // starter of the same id create its scope just in time for
+    // this launcher to stop it. `err_write` is dropped here so
+    // the spool reader below sees EOF promptly.
     drop(err_write);
-    // Handshake error, or EOF (child exited before ready) — or a
-    // TIMEOUT (no line in 30 s). On timeout the systemd-run child
-    // is still alive and so is any inner supervisor it started;
-    // leaving it would create a live session after the caller was
-    // told the start failed (125). Kill the child and stop its
-    // scope so a failed start never leaves a session behind.
-    timed_out = line.is_empty();
-    if timed_out {
+    if line.is_empty() {
         crate::limits::cleanup_failed_start(&unit);
     }
     // SAFETY: signal our own child.
     unsafe {
         libc::kill(child, libc::SIGKILL);
-        // Blocking reap: the child was SIGKILLed above, so it
-        // dies; waitpid reaps it rather than leaving a zombie.
-        // (The WNOHANG call that used to follow could not reap a
-        // child that needed a scheduler tick to die.)
+        // Blocking reap with EINTR retry: the child was SIGKILLed
+        // above, so it dies; waitpid reaps it rather than leaving
+        // a zombie. (The WNOHANG call that used to follow could
+        // not reap a child that needed a scheduler tick to die.)
         let mut st: libc::c_int = 0;
-        libc::waitpid(child, &mut st, 0);
+        loop {
+            let r = libc::waitpid(child, &mut st, 0);
+            if r == child {
+                break;
+            }
+            if r < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
+        }
     }
+    drop(lock);
     let _detail = drain_first_line(&err_read);
     drop(err_read);
     if first.starts_with("error") {

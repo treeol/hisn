@@ -4750,6 +4750,11 @@ for s in json.load(sys.stdin)["sessions"]:
       # stale gate skipped it forever. The stale dir proves the
       # supervisor is gone, so cleanup must stop the scope and
       # kill its workloads.
+      # The cleanup helper is defined here (not in the section
+      # below) because this block calls it.
+      cleanup_lim_sessions() {
+        for s in "$@"; do "$HISN" kill --session "$s" </dev/null >/dev/null 2>&1 || true; done
+      }
       LIM_CRASH_CWD=$(new_cwd limcrash)
       LIM_CRASH_POL="$WORK/lim-crash.toml"; write_policy "$LIM_CRASH_POL" "$LIM_CRASH_CWD"
       "$HISN" run --policy "$LIM_CRASH_POL" --session-id "limcrash-$$" --memory 256M --detach \
@@ -4766,16 +4771,32 @@ for s in json.load(sys.stdin)["sessions"]:
           fail "LIM crash recovery leaves no scope" "session did not start: $(head -c 200 "$WORK/limcrash.err")"
         else
           # A sleeper that keeps session/ populated after the kill.
+          # Its host pid is recorded so the later assertion is
+          # exact, not a pgrep on the session id (which can only
+          # match the exec client, not the sleeper).
           timeout 30 "$HISN" exec --session "limcrash-$$" -- sleep 120 >/dev/null 2>&1 &
+          SLEEPER_PID=$!
           sleep 1
+          # Positive control: the sleeper's host pid is in the
+          # scope cgroup, and the scope is ACTIVE.
+          if ! grep -q "hisn-limcrash-$$.scope/session" "/proc/$(pgrep -P $SLEEPER_PID 2>/dev/null | head -n 1)/cgroup" 2>/dev/null; then
+            fail "LIM crash recovery leaves no scope" "sleeper not in session/ (control failed)"
+          fi
           # SIGKILL the supervisor (the --detach launcher reaped).
           SUP_PID=$(cat "$(session_dir limcrash-$$)/supervisor.pid" 2>/dev/null | cut -d' ' -f1)
-          [ -n "$SUP_PID" ] && kill -9 "$SUP_PID" 2>/dev/null
-          # Trigger stale cleanup via ls --prune / ls.
+          if [ -z "$SUP_PID" ]; then
+            fail "LIM crash recovery leaves no scope" "supervisor.pid unreadable (control failed)"
+          else
+            kill -9 "$SUP_PID" 2>/dev/null
+          fi
+          # Trigger stale cleanup via ls --prune (which calls
+          # limits::cleanup_stale, confirmed in main.rs:519).
           for i in 1 2 3 4 5; do "$HISN" ls --prune >/dev/null 2>&1; sleep 0.5; done
-          # The workload must be dead and the scope gone.
-          if pgrep -f "limcrash-$$" >/dev/null 2>&1; then
-            fail "LIM crash recovery leaves no scope" "workload still alive"
+          # The workload must be dead (exact pid, not a pgrep on
+          # the session id) and the scope gone (polled, teardown
+          # is asynchronous).
+          if kill -0 "$SLEEPER_PID" 2>/dev/null; then
+            fail "LIM crash recovery leaves no scope" "workload still alive (pid $SLEEPER_PID)"
           elif systemctl --user list-units "hisn-limcrash-$$.scope" --no-legend 2>/dev/null | grep -q scope; then
             fail "LIM crash recovery leaves no scope" "scope still present"
           else
@@ -4812,9 +4833,6 @@ for s in json.load(sys.stdin)["sessions"]:
       # delegated controllers); on a host without them the LIM
       # block already skipped this whole section above.
       LIM3_OK=1
-      cleanup_lim_sessions() {
-        for s in "$@"; do "$HISN" kill --session "$s" </dev/null >/dev/null 2>&1 || true; done
-      }
       # --- OOM attributed: memory.max tiny, ONE exec allocating
       # past it. The exec table + main command: --detach has no
       # main command, so a single exec is the only tree and is

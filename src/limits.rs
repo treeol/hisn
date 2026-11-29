@@ -353,11 +353,24 @@ pub fn parse_hisn_units(output: &str) -> Vec<(String, String)> {
 ///
 /// Best-effort: all errors are logged, never fatal. Called from
 /// the same sites as stale session-dir cleanup (F9).
+pub fn cleanup_stale(roots: &[PathBuf], uid: u32) {
+    let Some(systemctl) = find_systemd_tool("systemctl") else {
+        return;
+    };
+    let _ = std::process::Command::new(&systemctl)
+        .args(["--user", "stop", unit])
+        .output();
+    let _ = std::process::Command::new(&systemctl)
+        .args(["--user", "reset-failed", unit])
+        .output();
+}
 
 /// Stop a scope whose start failed (launcher handshake timeout
 /// or error): the transient scope dies when its cgroup empties,
 /// but a live inner supervisor keeps it populated — so kill the
-/// unit itself. Best-effort, never fatal.
+/// unit itself. Best-effort, never fatal. Callers hold the
+/// per-id lock across the call, so a concurrent starter of the
+/// same id cannot have its new scope stopped by this.
 pub fn cleanup_failed_start(unit: &str) {
     let Some(systemctl) = find_systemd_tool("systemctl") else {
         return;
@@ -433,16 +446,13 @@ pub fn cleanup_stale(roots: &[PathBuf], uid: u32) {
         if !sup.is_dir() {
             continue;
         }
-        // Gate (b): supervisor cgroup empty, or its pid dead.
-        // 0.7.0 Gate B2: the OLD gate required "all pids dead"
-        // BEFORE the ownership test, which then tried to read
-        // /proc/<dead-pid>/cmdline (always empty) — the ownership
-        // proof was unreachable for pids. Now: an ACTIVE unit
-        // with a live supervisor pid is never stale; a unit
-        // with an empty supervisor cgroup but a LIVE supervisor
-        // process elsewhere is also never stale (the supervisor
-        // may have moved). Only: supervisor cgroup empty AND
-        // unit not active (no session running at all).
+        // Gate (b): the supervisor cgroup must be empty AND the
+        // unit must not be active (no session running at all) —
+        // OR the crash-recovery shape below. 0.7.0 Gate B2: an
+        // ACTIVE unit with a live supervisor pid is never stale;
+        // a unit with an empty supervisor cgroup but a LIVE
+        // supervisor process elsewhere is also never stale (the
+        // supervisor may have moved).
         //
         // Crash-recovery exception (Gate F, 0.7.0 re-check): a
         // supervisor SIGKILLed while sandbox workloads still run
@@ -454,18 +464,28 @@ pub fn cleanup_stale(roots: &[PathBuf], uid: u32) {
         // the supervisor is gone, so an active unit with a stale
         // dir and an empty supervisor cgroup IS stale and must be
         // stopped (killing its workloads with the scope).
-        let procs = std::fs::read_to_string(sup.join("cgroup.procs")).unwrap_or_default();
-        let sup_pids: Vec<i32> = procs
+        // The supervisor cgroup contents decide gate (b). An
+        // UNREADABLE cgroup.procs is "unknown", never "empty":
+        // treating it as empty would stop an active scope on a
+        // transient I/O error, so fail closed and skip.
+        let procs_body = match std::fs::read_to_string(sup.join("cgroup.procs")) {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::info!("stale limits scope {unit}: cannot read supervisor cgroup.procs ({e}), skipped");
+                continue;
+            }
+        };
+        let sup_pids: Vec<i32> = procs_body
             .split_whitespace()
             .filter_map(|s| s.parse().ok())
             .collect();
         let unit_active = is_unit_active(&systemctl, &unit);
         let _ = &self_exe; // ownership is by construction (same user manager)
-        let crashed = no_live_dir && sup_pids.is_empty();
-        if unit_active && !crashed {
-            continue;
-        }
-        if !crashed && !sup_pids.is_empty() {
+        // Decide staleness by the pure, table-tested helper so
+        // the truth table is unit-tested, not discoverable only
+        // by code reading. `no_live_dir` is already true here
+        // (the early continue above), so it is folded in.
+        if !scope_staleness(unit_active, sup_pids.is_empty(), no_live_dir) {
             continue;
         }
         tracing::info!("stale limits scope {unit}: stopping");
@@ -481,6 +501,28 @@ pub fn cleanup_stale(roots: &[PathBuf], uid: u32) {
         let _ = std::fs::remove_dir(&scope_dir);
         let _ = uid; // ownership is by construction (same user's manager)
     }
+}
+
+/// Pure staleness decision for `cleanup_stale` gate (b), called
+/// only when gate (a) already found no live session dir (for
+/// this helper `no_live_dir` is the whole of gate (a)).
+/// Truth table:
+/// - supervisor cgroup non-empty ⇒ never stale (a supervisor
+///   is alive in the cgroup, or one moved elsewhere);
+/// - supervisor cgroup empty + unit inactive ⇒ stale (no
+///   session running at all);
+/// - supervisor cgroup empty + unit ACTIVE + no live dir ⇒
+///   stale (crash-recovery: the supervisor was SIGKILLed and
+///   its stale dir proves it; an active LIVE supervisor would
+///   have a live dir and never reach here).
+pub fn scope_staleness(unit_active: bool, sup_empty: bool, no_live_dir: bool) -> bool {
+    if !sup_empty {
+        return false;
+    }
+    if !unit_active {
+        return true;
+    }
+    no_live_dir
 }
 
 fn is_unit_active(systemctl: &Path, unit: &str) -> bool {
@@ -1446,6 +1488,19 @@ mod tests {
         );
         // No trees at all.
         assert!(attribute_oom(&[]).is_none());
+    }
+
+    #[test]
+    #[test]
+    fn scope_staleness_truth_table() {
+        // (unit_active, sup_empty, no_live_dir) -> stale
+        assert!(!scope_staleness(false, false, true)); // supervisor alive in cgroup
+        assert!(!scope_staleness(true, false, true)); // supervisor alive in cgroup
+        assert!(!scope_staleness(true, false, false));
+        assert!(scope_staleness(false, true, true)); // inactive + empty: stale
+        assert!(!scope_staleness(false, true, false)); // live dir, never reaches here
+        assert!(scope_staleness(true, true, true)); // crash-recovery shape
+        assert!(!scope_staleness(true, true, false)); // live dir: supervisor alive
     }
 
     #[test]

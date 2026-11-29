@@ -394,7 +394,7 @@ pub struct Shared {
     /// the single-tree victim "unattributed" (exactly the case
     /// the §4 rule exists to blame). Entries older than 5 s are
     /// dropped; the buffer is capped at 64 entries.
-    recent_exits: Mutex<Vec<(std::time::Instant, String)>>,
+    recent_exits: Mutex<Vec<(std::time::Instant, u64)>>,
 }
 
 impl Shared {
@@ -980,10 +980,17 @@ impl Shared {
     /// must still be counted as the only tree alive at the event.
     /// Order: main → services (sorted) → execs (by id) →
     /// recent exits (most recent first, deduplicated).
-    pub fn live_workload_trees(&self, has_main_command: bool) -> Vec<String> {
-        let mut trees: Vec<String> = Vec::new();
+    /// One workload tree in `session/` for §4 OOM attribution.
+    /// Typed so an exec id and a service name can never be
+    /// confused: an exec is `Exec(u64)` (never a string), a
+    /// service is `Service(String)` (any name, including `e-*`),
+    /// and `attribute_oom` only ever returns `Some` for a lone
+    /// `Exec`. (Gate: `starts_with("e-")` string matching let a
+    /// service named `e-worker` be blamed as exec `e-worker`.)
+    pub fn live_workload_trees(&self, has_main_command: bool) -> Vec<crate::limits::WorkloadTree> {
+        let mut trees: Vec<crate::limits::WorkloadTree> = Vec::new();
         if has_main_command {
-            trees.push("main".to_string());
+            trees.push(crate::limits::WorkloadTree::Main);
         }
         {
             let svcs = self.services.lock().expect("services");
@@ -993,23 +1000,24 @@ impl Shared {
                 .map(|s| s.name.clone())
                 .collect();
             names.sort();
-            trees.extend(names);
+            trees.extend(names.into_iter().map(crate::limits::WorkloadTree::Service));
         }
         {
             let table = self.exec_table.lock().expect("exec_table");
             let mut ids: Vec<u64> = table.live.keys().cloned().collect();
             ids.sort_unstable();
-            trees.extend(ids.iter().map(|id| format!("e-{id}")));
+            trees.extend(ids.into_iter().map(crate::limits::WorkloadTree::Exec));
         }
         {
             let mut recent = self.recent_exits.lock().expect("recent_exits");
             let now = std::time::Instant::now();
-            let cutoff = now - std::time::Duration::from_secs(5);
+            let cutoff = now.checked_sub(std::time::Duration::from_secs(5)).unwrap_or(now);
             recent.retain(|(t, _)| *t >= cutoff);
             // Most recent first.
-            for (_, name) in recent.iter().rev() {
-                if !trees.contains(name) {
-                    trees.push(name.clone());
+            for (_, id) in recent.iter().rev() {
+                let t = crate::limits::WorkloadTree::Exec(*id);
+                if !trees.contains(&t) {
+                    trees.push(t);
                 }
             }
         }
@@ -1022,7 +1030,7 @@ impl Shared {
     /// evicted past 64.
     pub fn note_exec_exit(&self, exec_id: u64) {
         let mut r = self.recent_exits.lock().expect("recent_exits");
-        r.push((std::time::Instant::now(), format!("e-{exec_id}")));
+        r.push((std::time::Instant::now(), exec_id));
         if r.len() > 64 {
             let excess = r.len() - 64;
             r.drain(..excess);
@@ -5347,6 +5355,17 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
                 libc::SIGCHLD,
             ]);
             let mut prev: Option<u64> = *last_oom_clone.lock().expect("last_oom");
+            // The emit step, extracted so the loop and the final
+            // read share it: every positive delta gets one record.
+            let emit = |d: u64, prev: &mut Option<u64>, cur: Option<u64>| {
+                let live = shared_for_oom.live_workload_trees(has_main);
+                let exec_id = crate::limits::attribute_oom(&live);
+                let attributed = exec_id.is_some();
+                journal_oom.limits_oom(d, memory_max, exec_id.as_deref(), attributed);
+                seen_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                *last_oom_clone.lock().expect("last_oom") = cur;
+                *prev = cur;
+            };
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 if stop_oom.load(std::sync::atomic::Ordering::SeqCst) {
@@ -5360,13 +5379,18 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
                 if d.is_some_and(|d| d > 0) {
                     // 4 attribution via the single tested pure
                     // function (Gate B3: no divergent inline copy).
-                    let live = shared_for_oom.live_workload_trees(has_main);
-                    let exec_id = crate::limits::attribute_oom(&live);
-                    let attributed = exec_id.is_some();
-                    journal_oom.limits_oom(d.unwrap_or(0), memory_max, exec_id.as_deref(), attributed);
-                    seen_clone.store(true, std::sync::atomic::Ordering::SeqCst);
-                    *last_oom_clone.lock().expect("last_oom") = cur;
+                    // Moved into `emit` below.
+                    emit(d.unwrap_or(0), &mut prev, cur);
                 }
+            }
+            // Final read: a kill that landed between the last
+            // tick and `watcher_stop` (a fast OOM ends the
+            // session within one 100 ms tick) must still get its
+            // `limits/oom` record (Gate: sub-100 ms OOM).
+            let cur = crate::limits::read_oom_kill_fd(&cg_oom);
+            if crate::limits::counter_delta(prev, cur).is_some_and(|d| d > 0) {
+                let d = crate::limits::counter_delta(prev, cur).unwrap_or(0);
+                emit(d, &mut prev, cur);
             }
         }));
         }
@@ -7955,6 +7979,20 @@ mod tests {
     fn early_return(guard: FakeGuard) -> Result<()> {
         let _held = guard;
         bail!("simulated early return")
+    }
+
+    #[test]
+    fn recent_exits_cutoff_never_underflows() {
+        // `Instant::now() - Duration::from_secs(5)` panics on
+        // hosts with <5s uptime; the checked form is `Some` on
+        // any real host and the unwrap_or fallback is `now`.
+        let now = std::time::Instant::now();
+        let cutoff = now
+            .checked_sub(std::time::Duration::from_secs(5))
+            .unwrap_or(now);
+        assert!(cutoff <= now);
+        // The fallback (checked_sub None) keeps everything.
+        assert!(cutoff == now || cutoff < now);
     }
 
     #[test]

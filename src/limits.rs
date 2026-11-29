@@ -935,18 +935,31 @@ pub fn counter_delta(before: Option<u64>, after: Option<u64>) -> Option<u64> {
     Some(after?.saturating_sub(before?))
 }
 
+/// One workload tree in `session/` for 4 OOM attribution. Typed
+/// so an exec id and a service name can never be confused: execs
+/// are `Exec(u64)`, services are `Service(String)` (any name,
+/// including `e-*`), and the main command is `Main`. Only a lone
+/// `Exec` is ever attributed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkloadTree {
+    Main,
+    Service(String),
+    Exec(u64),
+}
+
 /// The 4 attribution rule, pure: given the list of live
-/// workload-tree names (main command counts — a lone exec next
-/// to a running main command is *not* blamed; services and
-/// recently-exited execs are already in the list — see
-/// `live_workload_trees`), returns `Some("e-<n>")` iff exactly
-/// one tree is alive in total AND that tree is an exec, else
-/// `None` (unattributed: a lone main/service is never blamed).
+/// workload trees (main counts — a lone exec next to a running
+/// main command is *not* blamed), returns `Some("e-<n>")` iff
+/// exactly one tree is alive in total AND it is an exec, else
+/// `None` (unattributed: a lone main/service is never blamed,
+/// and a service named `e-*` is `Service`, not `Exec`).
 /// This is the ONLY attribution function: the watcher calls it
 /// and nothing else (Gate B3: a divergent inline copy existed).
-pub fn attribute_oom(live_trees: &[String]) -> Option<String> {
-    if live_trees.len() == 1 && live_trees[0].starts_with("e-") {
-        Some(live_trees[0].clone())
+pub fn attribute_oom(live_trees: &[WorkloadTree]) -> Option<String> {
+    if live_trees.len() == 1
+        && let WorkloadTree::Exec(id) = live_trees[0]
+    {
+        Some(format!("e-{id}"))
     } else {
         None
     }
@@ -1343,28 +1356,46 @@ mod tests {
 
     #[test]
     fn oom_attribution_counts_all_workload_trees() {
+        use crate::limits::{WorkloadTree, attribute_oom};
         // Single live tree + that tree is the exec => attributed.
         assert_eq!(
-            attribute_oom(&["e-7".to_string()]),
+            attribute_oom(&[WorkloadTree::Exec(7)]),
             Some("e-7".to_string())
         );
         // Main command always counts: a lone exec beside it is not
         // blamed (plan 4: "The main command always counts").
         assert_eq!(
-            attribute_oom(&["main".to_string(), "e-7".to_string()]),
+            attribute_oom(&[WorkloadTree::Main, WorkloadTree::Exec(7)]),
             None
         );
         // Service + exec: two trees => unattributed.
         assert_eq!(
-            attribute_oom(&["svc1".to_string(), "e-3".to_string()]),
+            attribute_oom(&[
+                WorkloadTree::Service("svc1".to_string()),
+                WorkloadTree::Exec(3)
+            ]),
             None
         );
-        // A lone main command is never blamed (Gate B3: the old
+        // A lone main command is never blamed.
+        assert_eq!(attribute_oom(&[WorkloadTree::Main]), None);
+        // A lone service is never blamed (Gate: the old
         // two-arg form returned Some whenever given an exec id,
         // even with only main alive).
-        assert_eq!(attribute_oom(&["main".to_string()]), None);
-        // A lone service is never blamed.
-        assert_eq!(attribute_oom(&["svc1".to_string()]), None);
+        assert_eq!(
+            attribute_oom(&[WorkloadTree::Service("svc1".to_string())]),
+            None
+        );
+        // Collision: a service literally named "e-worker" must
+        // NEVER be read as exec e-worker. Entity-typed trees
+        // make the confusion unrepresentable.
+        assert_eq!(
+            attribute_oom(&[WorkloadTree::Service("e-worker".to_string())]),
+            None
+        );
+        assert_eq!(
+            attribute_oom(&[WorkloadTree::Service("e-7".to_string())]),
+            None
+        );
         // No trees at all.
         assert!(attribute_oom(&[]).is_none());
     }

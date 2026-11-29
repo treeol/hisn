@@ -4676,6 +4676,199 @@ for s in json.load(sys.stdin)["sessions"]:
       else
         pass "LIM stop leaves no hisn scope"
       fi
+
+      # ================================================ LIM-OOM / LIM-PIDS (Block 3)
+      # 0.7.0 (plan §4): memory.events + hierarchical pids.events
+      # watchers, attribution by counting all live workload trees
+      # in session/, and stop cause `oom` when init is killed.
+      #
+      # Probe-driven: the probe is already in $CX2 (leakprobe is
+      # copied there). Every OOM/pids run uses a FRESH session so
+      # the baseline counters are 0 and the assertions are exact.
+      # Each block below stops its own session in ALL paths
+      # (the Step-2 lesson: zombie sessions poison later runs).
+      # Skip rules mirror the LIM block above (systemd-run +
+      # delegated controllers); on a host without them the LIM
+      # block already skipped this whole section above.
+      LIM3_OK=1
+      cleanup_lim_sessions() {
+        for s in "$@"; do "$HISN" kill --session "$s" </dev/null >/dev/null 2>&1 || true; done
+      }
+      # --- OOM attributed: memory.max tiny, ONE exec allocating
+      # past it. The exec table + main command: --detach has no
+      # main command, so a single exec is the only tree and is
+      # blamed. After the exec is killed, the session survives
+      # (init was not the victim).
+      if [ "$LIM3_OK" = 1 ]; then
+        LIM_OOM_CWD=$(new_cwd limoom)
+        LIM_OOM_POL="$WORK/lim-oom.toml"; write_policy "$LIM_OOM_POL" "$LIM_OOM_CWD"
+        # Note: --memory min is 64M; use 64M.
+        if "$HISN" run --policy "$LIM_OOM_POL" --session-id "limoom-$$" --memory 64M --detach \
+            </dev/null >"$WORK/limoom.out" 2>"$WORK/limoom.err"; then
+          limoom_ready=0
+          for i in $(seq 1 150); do
+            "$HISN" ls --json 2>/dev/null | grep -q "limoom-$$" && { limoom_ready=1; break; }
+            sleep 0.1
+          done
+          if [ "$limoom_ready" != 1 ]; then
+            fail "LIM OOM attributed" "session did not start: $(head -c 300 "$WORK/limoom.err")"
+            cleanup_lim_sessions "limoom-$$"
+          else
+            # One exec allocating well past 64M.
+            LIM_OOM_EXPO=$(timeout 30 "$HISN" exec --session "limoom-$$" -- \
+              sh -c 'head -c 200000000 /dev/zero > /dev/null' </dev/null 2>&1) || true
+            sleep 3
+            LIM_OOM_J=$("$HISN" journal --session "limoom-$$" --json 2>/dev/null | python3 -c '
+import json, sys
+for line in sys.stdin:
+    r = json.loads(line)
+    if r["kind"] == "limits/oom":
+        d = r["data"]
+        print(d.get("exec_id"), d.get("attributed"), d.get("count", 0) > 0, d.get("memory_max"))
+' 2>/dev/null)
+            case "$LIM_OOM_J" in
+              e-*" True True"*"67108864"*) pass "LIM OOM attributed" ;;
+              *) fail "LIM OOM attributed" "got [$LIM_OOM_J] journal: $("$HISN" journal --session "limoom-$$" 2>/dev/null | head -c 400)" ;;
+            esac
+            cleanup_lim_sessions "limoom-$$"
+          fi
+        else
+          fail "LIM OOM attributed" "session did not start: $(head -c 300 "$WORK/limoom.err")"
+        fi
+        rm -rf "$LIM_OOM_CWD"
+      fi
+
+      # --- OOM unattributed: a service AND an exec both alive;
+      # the alloc past 64M cannot be blamed on either alone.
+      if [ "$LIM3_OK" = 1 ]; then
+        LIM_U_CWD=$(new_cwd limu)
+        LIM_U_PROFILE="$WORK/lim-u.toml"
+        cat >"$LIM_U_PROFILE" <<EOF
+version = "hisn-profile/v1"
+[policy]
+version = "hisn-policy/v1"
+session.cwd = "$LIM_U_CWD"
+session.network = "none"
+[limits]
+memory = "64M"
+pids = 64
+[[services]]
+name = "svc1"
+exec = ["sh", "-c", "sleep 30"]
+EOF
+        if "$HISN" run --profile "$LIM_U_PROFILE" --session-id "limu-$$" --detach \
+            </dev/null >"$WORK/limu.out" 2>"$WORK/limu.err"; then
+          limu_ready=0
+          for i in $(seq 1 150); do
+            "$HISN" ls --json 2>/dev/null | grep -q "limu-$$" && { limu_ready=1; break; }
+            sleep 0.1
+          done
+          if [ "$limu_ready" != 1 ]; then
+            fail "LIM OOM unattributed" "session did not start: $(head -c 300 "$WORK/limu.err")"
+            cleanup_lim_sessions "limu-$$"
+          else
+            LIM_U_EXPO=$(timeout 30 "$HISN" exec --session "limu-$$" -- \
+              sh -c 'head -c 200000000 /dev/zero > /dev/null' </dev/null 2>&1) || true
+            sleep 3
+            LIM_U_J=$("$HISN" journal --session "limu-$$" --json 2>/dev/null | python3 -c '
+import json, sys
+for line in sys.stdin:
+    r = json.loads(line)
+    if r["kind"] == "limits/oom":
+        d = r["data"]
+        print(d.get("exec_id"), d.get("attributed"), d.get("count", 0) > 0)
+' 2>/dev/null)
+            case "$LIM_U_J" in
+              "None False True") pass "LIM OOM unattributed" ;;
+              *) fail "LIM OOM unattributed" "got [$LIM_U_J]" ;;
+            esac
+            cleanup_lim_sessions "limu-$$"
+          fi
+        else
+          fail "LIM OOM unattributed" "session did not start: $(head -c 300 "$WORK/limu.err")"
+        fi
+        rm -rf "$LIM_U_CWD"
+      fi
+
+      # --- pids.max: fork loop stops at pids.max; the host stays
+      # responsive; hierarchical pids.events max >= 1 journaled.
+      if [ "$LIM3_OK" = 1 ]; then
+        LIM_P_CWD=$(new_cwd limp)
+        LIM_P_POL="$WORK/lim-p.toml"; write_policy "$LIM_P_POL" "$LIM_P_CWD"
+        if "$HISN" run --policy "$LIM_P_POL" --session-id "limp-$$" --pids 16 --detach \
+            </dev/null >"$WORK/limp.out" 2>"$WORK/limp.err"; then
+          limp_ready=0
+          for i in $(seq 1 150); do
+            "$HISN" ls --json 2>/dev/null | grep -q "limp-$$" && { limp_ready=1; break; }
+            sleep 0.1
+          done
+          if [ "$limp_ready" != 1 ]; then
+            fail "LIM pids.max fork loop stops at max" "session did not start: $(head -c 300 "$WORK/limp.err")"
+            cleanup_lim_sessions "limp-$$"
+          else
+            LIM_P_OUT=$(timeout 30 "$HISN" exec --session "limp-$$" -- \
+              sh -c 'while :; do sleep 0.01 & done' </dev/null 2>&1) || true
+            # The fork loop must have hit EAGAIN and the exec must
+            # have failed (or the watcher must have journaled).
+            sleep 2
+            LIM_P_J=$("$HISN" journal --session "limp-$$" --json 2>/dev/null | python3 -c '
+import json, sys
+for line in sys.stdin:
+    r = json.loads(line)
+    if r["kind"] == "limits/pids-max":
+        d = r["data"]
+        print(d.get("pids_max"), d.get("max_seen", 0) >= 1)
+' 2>/dev/null)
+            case "$LIM_P_J" in
+              "16 True") pass "LIM pids.max fork loop stops at max" ;;
+              *) fail "LIM pids.max fork loop stops at max" "got [$LIM_P_J] exec-out: [$LIM_P_OUT]" ;;
+            esac
+            cleanup_lim_sessions "limp-$$"
+          fi
+        else
+          fail "LIM pids.max fork loop stops at max" "session did not start: $(head -c 300 "$WORK/limp.err")"
+        fi
+        rm -rf "$LIM_P_CWD"
+      fi
+
+      # --- stop cause oom: a foreground (non-detach) session
+      # whose main command allocates past memory.max; init gets
+      # SIGKILL; the stop record's cause is `oom` (not `init-lost`).
+      if [ "$LIM3_OK" = 1 ]; then
+        LIM_S_CWD=$(new_cwd lims)
+        LIM_S_POL="$WORK/lim-s.toml"; write_policy "$LIM_S_POL" "$LIM_S_CWD"
+        # Foreground run (no --detach): the supervisor relays the
+        # command's fate. `head -c 200M /dev/zero > /dev/null` as
+        # the main command — allocation past 64M, then OOM kill.
+        timeout 30 "$HISN" run --policy "$LIM_S_POL" --session-id "lims-$$" --memory 64M -- \
+          sh -c 'head -c 200000000 /dev/zero > /dev/null' </dev/null >"$WORK/lims.out" 2>"$WORK/lims.err" || true
+        LIM_S_CAUSE=$("$HISN" journal --session "lims-$$" --json 2>/dev/null | python3 -c '
+import json, sys
+for line in sys.stdin:
+    r = json.loads(line)
+    if r["kind"] == "session/stop" or r.get("kind") == "stop":
+        print(r["data"].get("cause"))
+' 2>/dev/null)
+        # The journal record kind for stop is `session/stop`
+        # (journal_session_with("stop", ..)); be tolerant and
+        # read the cause from any journal line carrying it.
+        if [ -z "$LIM_S_CAUSE" ]; then
+          LIM_S_CAUSE=$("$HISN" journal --session "lims-$$" --json 2>/dev/null | python3 -c '
+import json, sys
+for line in sys.stdin:
+    r = json.loads(line)
+    c = r["data"].get("cause") if isinstance(r.get("data"), dict) else None
+    if c:
+        print(c)
+' 2>/dev/null | head -1)
+        fi
+        case "$LIM_S_CAUSE" in
+          oom) pass "LIM stop cause oom" ;;
+          *) fail "LIM stop cause oom" "got [$LIM_S_CAUSE] journal: $("$HISN" journal --session "lims-$$" 2>/dev/null | head -c 400)" ;;
+        esac
+        cleanup_lim_sessions "lims-$$"
+        rm -rf "$LIM_S_CWD"
+      fi
     fi
     rm -rf "$LIM_CWD" "$LIM_SVC_CWD"
   fi

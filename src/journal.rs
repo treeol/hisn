@@ -632,6 +632,39 @@ impl Journal {
         );
     }
 
+    /// 0.7.0 (plan §4, Block 3): one `limits/oom` record per
+    /// `oom_kill` increase in `session/memory.events`.
+    /// `exec_id` + `attributed` follow the §4 rule (count all
+    /// live workload trees in `session/`; attribute only when
+    /// exactly one is alive — the main command always counts).
+    pub fn limits_oom(&self, count: u64, memory_max: u64, exec_id: Option<&str>, attributed: bool) {
+        let _ = self.append(
+            "limits/oom",
+            None,
+            json!({
+                "count": count,
+                "memory_max": memory_max,
+                "exec_id": exec_id,
+                "attributed": attributed,
+            }),
+        );
+    }
+
+    /// 0.7.0 (plan §4, Block 3): one `limits/pids-max` record
+    /// when the hierarchical `pids.events` `max` increases,
+    /// rate-limited once per 5 s burst window (same discipline
+    /// as `ssh/sign-summary`).
+    pub fn limits_pids_max(&self, pids_max: u64, max_seen: u64) {
+        let _ = self.append(
+            "limits/pids-max",
+            None,
+            json!({
+                "pids_max": pids_max,
+                "max_seen": max_seen,
+            }),
+        );
+    }
+
     /// 0.6.0 (ADR 0022): record one connect decision (`network/connect`).
     /// `verdict` is allow/refuse/continue; `reason` is a short
     /// machine-readable cause; `target` is the `ip:port` (or family) the

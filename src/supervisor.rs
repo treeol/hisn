@@ -958,6 +958,33 @@ impl Shared {
         !self.exec_table.lock().expect("exec_table").is_empty()
     }
 
+    /// 0.7.0 Block 3 (plan §4): the live workload-tree names in
+    /// `session/` for OOM attribution: `"main"` when the main
+    /// command exists (not a `--detach` session), one entry per
+    /// running service (the `Shared.services` map), and
+    /// `"e-<n>"` per live exec in the exec table. Order is
+    /// main → services (sorted by name, deterministic) → execs
+    /// (by exec_id). A tree whose entry is gone is not counted.
+    pub fn live_workload_trees(&self, has_main_command: bool) -> Vec<String> {
+        let mut trees: Vec<String> = Vec::new();
+        if has_main_command {
+            trees.push("main".to_string());
+        }
+        {
+            let svcs = self.services.lock().expect("services");
+            let mut names: Vec<String> = svcs.keys().cloned().collect();
+            names.sort();
+            trees.extend(names);
+        }
+        {
+            let table = self.exec_table.lock().expect("exec_table");
+            let mut ids: Vec<u64> = table.live.keys().cloned().collect();
+            ids.sort_unstable();
+            trees.extend(ids.iter().map(|id| format!("e-{id}")));
+        }
+        trees
+    }
+
     /// 0.4.1 step 7: the idle predicate input, read under `lease_lock` so an
     /// admission (a new client or exec) cannot interleave between the reads and
     /// the stop decision. `admit()` takes the same lock, so a request admitted
@@ -5232,6 +5259,93 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
     });
     report_ready(args, ready_fd, sdir, session_id, ssh_agent_expose);
 
+    // 0.7.0 Block 3 (plan §4): the OOM/pids watchers. Both poll
+    // the session cgroup through the dirfd (`/proc/self/fd/N`,
+    // no path races) every 100 ms and journal on increase.
+    // Inotify on the two event files would be tighter but the
+    // 100 ms poll avoids a new fd-watch subsystem and is ample
+    // for journal telemetry — this is measurement, not protection
+    // (the kernel enforces the limits either way).
+    //
+    // The memory watcher also stamps `last_oom_kill` (shared with
+    // the stop-cause computation below, which needs "the last
+    // observed value" per plan §4 — not "since start"). The pids
+    // watcher rate-limits to one `limits/pids-max` per 5 s burst
+    // window (same discipline as `ssh/sign-summary`).
+    // Both threads exit when `watcher_stop` is set (session end);
+    // they are joined before `run_session` returns.
+    let watcher_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let last_oom_kill: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(oom_baseline));
+    let watchers: Vec<thread::JoinHandle<()>> = if let Some(cg) = &session_cgroup_fd {
+        let has_main = !args.command.is_empty();
+        let shared_for_oom = std::sync::Arc::clone(&shared);
+        let stop_oom = std::sync::Arc::clone(&watcher_stop);
+        let last_oom_clone = std::sync::Arc::clone(&last_oom_kill);
+        let journal_oom = shared.journal.clone_for_engine();
+        let cg_oom = cg.try_clone().context("duplicating session cgroup fd for oom watcher")?;
+        let memory_max = limits.memory_bytes.unwrap_or(0);
+        let oom_handle = thread::spawn(move || {
+            let mut prev: Option<u64> = *last_oom_clone.lock().expect("last_oom");
+            let mut prev_memory_max = memory_max;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                if stop_oom.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                let cur = crate::limits::read_oom_kill_fd(&cg_oom);
+                if crate::limits::counter_delta(prev, cur).is_some_and(|d| d > 0) {
+                    let count = cur.unwrap_or(0);
+                    // §4 attribution: count all live workload
+                    // trees in session/ — main command (if any),
+                    // each service, each live exec (from the exec
+                    // table). Exactly one tree alive in total ⇒
+                    // attribute to that tree's exec (if it is an
+                    // exec); otherwise null + false.
+                    let live = shared_for_oom.live_workload_trees(has_main);
+                    let exec_id = if live.len() == 1 {
+                        // The single tree is "e-<n>" exactly when
+                        // the exec table holds that exec.
+                        live[0].strip_prefix("e-").map(str::to_owned)
+                    } else {
+                        None
+                    };
+                    let attributed = exec_id.is_some();
+                    journal_oom.limits_oom(count, prev_memory_max, exec_id.as_deref(), attributed);
+                    *last_oom_clone.lock().expect("last_oom") = cur;
+                    prev = cur;
+                }
+                prev_memory_max = memory_max;
+            }
+        });
+        let shared_for_pids = std::sync::Arc::clone(&shared);
+        let stop_pids = std::sync::Arc::clone(&watcher_stop);
+        let journal_pids = shared.journal.clone_for_engine();
+        let cg_pids = cg.try_clone().context("duplicating session cgroup fd for pids watcher")?;
+        let pids_max_cfg = limits.pids.unwrap_or(0);
+        let pids_handle = thread::spawn(move || {
+            let mut prev = crate::limits::read_pids_max_fd(&cg_pids);
+            let mut last_emit = std::time::Instant::now() - std::time::Duration::from_secs(10);
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                if stop_pids.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                let cur = crate::limits::read_pids_max_fd(&cg_pids);
+                if crate::limits::counter_delta(prev, cur).is_some_and(|d| d > 0) {
+                    prev = cur;
+                    if last_emit.elapsed() >= std::time::Duration::from_secs(5) {
+                        journal_pids.limits_pids_max(pids_max_cfg, cur.unwrap_or(0));
+                        last_emit = std::time::Instant::now();
+                    }
+                }
+            }
+            let _ = &shared_for_pids; // attribution is the memory watcher's.
+        });
+        vec![oom_handle, pids_handle]
+    } else {
+        Vec::new()
+    };
+
     // Phase: wait (idle timer + relay).
     let idle_timer = start_idle_timer(&policy, &shared, pid);
     let relay = relay_and_wait(pid, master, tty, &|| {
@@ -5286,6 +5400,34 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
         stop_requested,
         relay.detail,
     );
+    // 0.7.0 Block 3 (plan §4): init OOM. Init died by SIGKILL
+    // (StatusDetail::Signal(9)) and `oom_kill` increased since
+    // the *last observed* value (the watcher's stamp, which the
+    // watcher updates on every tick it sees), and the stop was
+    // not self-initiated (no `hisn stop`/`idle`/`supervisor-signal`
+    // — those are the higher-priority causes checked above, and
+    // the watcher + this re-read exclude them explicitly).
+    // The synchronous re-read happens here, after init's exit is
+    // known, so the delta vs the last tick is the kill's own
+    // contribution (the watcher may not have ticked yet).
+    let cause = if let Some(cg) = &session_cgroup_fd {
+        let init_oom_killed =
+            matches!(relay.detail, Some(init::StatusDetail::Signal(9)));
+        let after = crate::limits::read_oom_kill_fd(cg);
+        let last_seen = *last_oom_kill.lock().expect("last_oom");
+        let oom_increased = crate::limits::counter_delta(last_seen, after)
+            .is_some_and(|d| d > 0);
+        let self_initiated = stop_requested
+            || idle_expired_after.is_some()
+            || !relay.signals.is_empty();
+        if init_oom_killed && oom_increased && !self_initiated {
+            "oom"
+        } else {
+            cause
+        }
+    } else {
+        cause
+    };
     let mut stop_data = json!({
         "cause": cause,
         "duration_ms": session_started.elapsed().as_millis(),
@@ -5331,6 +5473,13 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
     shared.sync_journal();
 
     // Phase: teardown (host services, in-sandbox services, drain).
+    // Stop the watchers first: their journal records must be in
+    // before the stop record's sync above, and no watcher may
+    // outlive the session cgroup they poll.
+    watcher_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    for h in watchers {
+        let _ = h.join();
+    }
     teardown_services(&host_pids, &service_handles);
     control::drain(std::time::Duration::from_secs(2));
     // 0.7.0 (plan §3): stop — write 1 to session/cgroup.kill,
@@ -6381,6 +6530,11 @@ fn spawn_exec_helper(ctx: ExecContext) -> Result<ExecClient> {
 /// is `stopping` or `stopped`: `hisn stop` signals init through the `kill`
 /// op, so the supervisor takes no signal of its own) > `command-signal` >
 /// `command-exit` > `init-lost` (no status, or init itself died by a signal).
+/// 0.7.0 Block 3 adds `oom`: when init died by SIGKILL and `oom_kill`
+/// increased since the last watcher tick (plan §4), the caller in
+/// `run_session` overrides the cause to `"oom"` — it is not in this
+/// function's priority list because it needs the cgroup counters,
+/// which this pure function does not read.
 ///
 /// Init never dies from the command's signal: it folds it into `128 + n`
 /// (`init::decode_status`) and exits with that code, the same convention
@@ -7804,6 +7958,9 @@ mod tests {
         assert_eq!(c(false, false, false, Some(Code(193))), "command-exit");
         assert_eq!(c(false, false, false, Some(Code(3))), "command-exit");
         // init itself killed by a signal is not the command's doing
+        // (0.7.0: the run_session caller may override Signal(9) to
+        // "oom" after its synchronous counter re-read — this pure
+        // function has no counters and keeps "init-lost").
         assert_eq!(c(false, false, false, Some(Signal(9))), "init-lost");
         assert_eq!(c(false, false, false, None), "init-lost");
     }

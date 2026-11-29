@@ -2,8 +2,10 @@
 //! CLI-over-profile merge for the `[limits]` profile table and
 //! the `run --memory/--cpus/--pids` flags (Block 1), plus the
 //! cgroup v2 application for Mechanism S (Block 2: scope
-//! setup, limit writes, stop, stale cleanup, persistence).
-//! OOM/pids watchers are Block 3. The plan is
+//! setup, limit writes, stop, stale cleanup, persistence) and
+//! the OOM/pids watchers (Block 3: `memory.events` and the
+//! hierarchical `pids.events` readers, pure parsing and
+//! delta helpers, unit-tested). The plan is
 //! `docs/plans/0.7.0-limits.md` (§§3-5); where this module and
 //! the plan disagree, the code here is updated to match the
 //! plan's normative grammar.
@@ -880,6 +882,73 @@ pub fn read_usage(subpath: &str) -> Option<(Option<u64>, Option<u64>)> {
     Some((read("memory.current"), read("pids.current")))
 }
 
+// ------------------------------------------------------------ Block 3:
+// OOM/pids watchers (plan §4). Readers + pure parsers, all
+// fd-relative (no path races): the supervisor holds the
+// session/ dirfd and reads through /proc/self/fd/<fd>.
+
+/// `oom_kill` from the text of a cgroup `memory.events`
+/// file. Pure; unit-tested.
+pub fn parse_oom_kill(text: &str) -> Option<u64> {
+    text.lines().find_map(|l| {
+        let (k, v) = l.split_once(' ')?;
+        (k == "oom_kill").then(|| v.trim().parse().ok())?
+    })
+}
+
+/// `max` from the text of the hierarchical cgroup `pids.events`
+/// file (kernel ≥ 6.11 splits `max` into `.local` and the
+/// hierarchical file; plan §2.5 and §4 mandate the hierarchical
+/// one). Pure; unit-tested.
+pub fn parse_pids_max(text: &str) -> Option<u64> {
+    text.lines().find_map(|l| {
+        let (k, v) = l.split_once(' ')?;
+        (k == "max").then(|| v.trim().parse().ok())?
+    })
+}
+
+/// Read `<name>` from the session cgroup via the dirfd
+/// (`/proc/self/fd/<fd>/<name>`). `None` when unreadable.
+fn read_cgroup_file(session_fd: &OwnedFd, name: &str) -> Option<String> {
+    let path = format!(
+        "/proc/self/fd/{}/{}",
+        session_fd.as_raw_fd(),
+        name
+    );
+    std::fs::read_to_string(path).ok()
+}
+
+/// `oom_kill` from the session cgroup's `memory.events`.
+pub fn read_oom_kill_fd(session_fd: &OwnedFd) -> Option<u64> {
+    parse_oom_kill(&read_cgroup_file(session_fd, "memory.events")?)
+}
+
+/// Hierarchical `pids.events` `max` from the session cgroup.
+pub fn read_pids_max_fd(session_fd: &OwnedFd) -> Option<u64> {
+    parse_pids_max(&read_cgroup_file(session_fd, "pids.events")?)
+}
+
+/// The increase between two counter reads; `None` when either
+/// read failed (never guessed), `Some(0)` when the counter went
+/// down (cgroup recreated: `saturating_sub`).
+pub fn counter_delta(before: Option<u64>, after: Option<u64>) -> Option<u64> {
+    Some(after?.saturating_sub(before?))
+}
+
+/// The §4 attribution rule, pure: given the list of live
+/// workload-tree names (main command counts — a lone exec next
+/// to a running main command is *not* blamed) and the exec id
+/// of the (single) exec being considered, returns
+/// `Some(exec_id)` iff exactly one tree is alive in total,
+/// else `None` (unattributed). Unit-tested.
+pub fn attribute_oom(live_trees: &[String], exec_id: Option<&str>) -> Option<String> {
+    if live_trees.len() == 1 {
+        exec_id.map(str::to_owned)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1245,6 +1314,52 @@ mod tests {
         let target = app.join("hisn-abc.scope");
         std::fs::create_dir_all(&target).unwrap();
         assert_eq!(find_scope_dir_in("abc", root), Some(target));
+    }
+
+    #[test]
+    fn oom_pids_parsing_and_delta() {
+        // memory.events: oom_kill line among others
+        let mem = "low 0\nhigh 0\nmax 4\noom 2\noom_kill 5\noom_group_kill 0\n";
+        assert_eq!(parse_oom_kill(mem), Some(5));
+        assert_eq!(parse_oom_kill("low 0\nhigh 0\n"), None);
+        assert_eq!(parse_oom_kill(""), None);
+
+        // hierarchical pids.events: `max` (not `.local`)
+        let pids = "max 3\n";
+        assert_eq!(parse_pids_max(pids), Some(3));
+        assert_eq!(parse_pids_max(""), None);
+        assert_eq!(parse_pids_max("max 0\n"), Some(0));
+
+        // delta: saturating, never guessed
+        assert_eq!(counter_delta(Some(5), Some(7)), Some(2));
+        assert_eq!(counter_delta(Some(9), Some(2)), Some(0));
+        assert_eq!(counter_delta(None, Some(3)), None);
+        assert_eq!(counter_delta(Some(3), None), None);
+        assert_eq!(counter_delta(Some(3), Some(3)), Some(0));
+    }
+
+    #[test]
+    fn oom_attribution_counts_all_workload_trees() {
+        // Single live tree + that tree is the exec => attributed.
+        assert_eq!(
+            attribute_oom(&["e-7".to_string()], Some("e-7")),
+            Some("e-7".to_string())
+        );
+        // Main command always counts: a lone exec beside it is not
+        // blamed (plan §4: "The main command always counts").
+        assert_eq!(
+            attribute_oom(&["main".to_string(), "e-7".to_string()], Some("e-7")),
+            None
+        );
+        // Service + exec: two trees => unattributed.
+        assert_eq!(
+            attribute_oom(&["svc1".to_string(), "e-3".to_string()], Some("e-3")),
+            None
+        );
+        // No exec id to give, even when single-tree.
+        assert_eq!(attribute_oom(&["main".to_string()], None), None);
+        // No trees at all.
+        assert!(attribute_oom(&[], Some("e-1")).is_none());
     }
 
     #[test]

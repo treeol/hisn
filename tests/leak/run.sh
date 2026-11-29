@@ -27,13 +27,13 @@ PY="python3 $HERE/l8.py"
 PASSES=0 FAILS=0 SKIPS=0 WEAKS=0
 OUTPUT_LOG=""
 pass() { PASSES=$((PASSES + 1)); printf 'PASS  %s\n' "$1"; OUTPUT_LOG="$OUTPUT_LOG
-$1"; }
+PASS  $1"; }
 fail() { FAILS=$((FAILS + 1)); printf 'FAIL  %s -- %s\n' "$1" "$2"; OUTPUT_LOG="$OUTPUT_LOG
-$1"; }
+FAIL  $1"; }
 skip() { SKIPS=$((SKIPS + 1)); printf 'SKIP  %s -- %s\n' "$1" "$2"; OUTPUT_LOG="$OUTPUT_LOG
-$1"; }
+SKIP  $1"; }
 weak() { WEAKS=$((WEAKS + 1)); printf 'WEAK  %s -- %s\n' "$1" "$2"; OUTPUT_LOG="$OUTPUT_LOG
-$1"; }
+WEAK  $1"; }
 eq() { # eq NAME GOT WANT
   if [ "$2" = "$3" ]; then pass "$1"; else fail "$1" "got [$2] want [$3]"; fi
 }
@@ -5069,10 +5069,13 @@ if [ -f "$MANIFEST" ]; then
         # the id contains a colon (the line starts with "<id> ").
         # The verdict word differs in width (PASS=4, SKIP=4, FAIL=4,
         # WEAK=4), so "SKIP  LIM: …" carries two spaces after SKIP;
-        # normalize them out before matching.
+        # normalize them out before matching. The colon-form branch
+        # matches "LIM: …" against the full line (a "LIM " prefix
+        # cannot match "LIM: …"), and the text branch matches
+        # "<id>: <text>" where the id carries the colon.
         NORM_LOG=$(printf '%s\n' "$OUTPUT_LOG" | sed 's/^\(PASS\|FAIL\|SKIP\|WEAK\)  /\1 /')
         printf '%s\n' "$NORM_LOG" | grep -qF -- "$id " ||
-          printf '%s\n' "$NORM_LOG" | grep -F -- "$want_id " | grep -qF -- "$want_txt" ||
+          printf '%s\n' "$NORM_LOG" | grep -F -- "$want_id:" | grep -qF -- "$want_txt" ||
           { fail "manifest $id" "no $want_id line containing [$want_txt] (check silently dropped?)"; }
         ;;
       *)

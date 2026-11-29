@@ -5053,7 +5053,9 @@ fi
 # the last block: it must come after every test.)
 MANIFEST="$HERE/MANIFEST"
 if [ -f "$MANIFEST" ]; then
-  EMITTED=$(printf '%s\n' "$OUTPUT_LOG" | sed -n 's/^\(L[0-9][0-9]*[a-z]*\)\([^0-9a-z].*\)\{0,1\}$/\1/p' | sort -u)
+  # `OUTPUT_LOG` carries "<VERDICT>  <id> <text>" lines (the same
+  # text that is printed); strip the verdict before extracting.
+  EMITTED=$(printf '%s\n' "$OUTPUT_LOG" | sed 's/^\(PASS\|FAIL\|SKIP\|WEAK\)  //' | sed -n 's/^\(L[0-9][0-9]*[a-z]*\)\([^0-9a-z].*\)\{0,1\}$/\1/p' | sort -u)
   MISSING=""
   while IFS= read -r id; do
     [ -z "$id" ] && continue

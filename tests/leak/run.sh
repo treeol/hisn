@@ -3086,10 +3086,8 @@ if needs_host; then
       else
         fail "L73 --name-prefix prunes the matching stopped session only" "after prune: a-kept=$([ -d "$L73A_DIR" ] && echo yes || echo no) b-kept=$([ -d "$L73B_DIR" ] && echo yes || echo no)"
       fi
-      # A second --name-prefix (empty) prune removes the rest:
-      # bare --prune is no longer used (it can remove foreign
-      # sessions in a different pid namespace).
-      "$HISN" ls --prune --name-prefix "${L73_PREFIX}" >/dev/null 2>&1
+      # The second prune uses B's own name prefix to remove it.
+      "$HISN" ls --prune --name-prefix "${L73B_NAME%%-*}" >/dev/null 2>&1
       [ -d "$L73B_DIR" ] && fail "L73 second --name-prefix prune" "b still present" \
         || pass "L73 --name-prefix prunes all matching sessions"
     else

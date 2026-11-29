@@ -353,6 +353,23 @@ pub fn parse_hisn_units(output: &str) -> Vec<(String, String)> {
 ///
 /// Best-effort: all errors are logged, never fatal. Called from
 /// the same sites as stale session-dir cleanup (F9).
+
+/// Stop a scope whose start failed (launcher handshake timeout
+/// or error): the transient scope dies when its cgroup empties,
+/// but a live inner supervisor keeps it populated — so kill the
+/// unit itself. Best-effort, never fatal.
+pub fn cleanup_failed_start(unit: &str) {
+    let Some(systemctl) = find_systemd_tool("systemctl") else {
+        return;
+    };
+    let _ = std::process::Command::new(&systemctl)
+        .args(["--user", "stop", unit])
+        .output();
+    let _ = std::process::Command::new(&systemctl)
+        .args(["--user", "reset-failed", unit])
+        .output();
+}
+
 pub fn cleanup_stale(roots: &[PathBuf], uid: u32) {
     let Some(systemctl) = find_systemd_tool("systemctl") else {
         return;
@@ -426,6 +443,17 @@ pub fn cleanup_stale(roots: &[PathBuf], uid: u32) {
         // process elsewhere is also never stale (the supervisor
         // may have moved). Only: supervisor cgroup empty AND
         // unit not active (no session running at all).
+        //
+        // Crash-recovery exception (Gate F, 0.7.0 re-check): a
+        // supervisor SIGKILLed while sandbox workloads still run
+        // in `session/` leaves the scope ACTIVE with an empty
+        // supervisor cgroup — the old gate above skipped it
+        // forever, so the same session id could never be reused
+        // and the scope (and its workloads) leaked. The
+        // discriminator is the session dir: a stale dir proves
+        // the supervisor is gone, so an active unit with a stale
+        // dir and an empty supervisor cgroup IS stale and must be
+        // stopped (killing its workloads with the scope).
         let procs = std::fs::read_to_string(sup.join("cgroup.procs")).unwrap_or_default();
         let sup_pids: Vec<i32> = procs
             .split_whitespace()
@@ -433,7 +461,11 @@ pub fn cleanup_stale(roots: &[PathBuf], uid: u32) {
             .collect();
         let unit_active = is_unit_active(&systemctl, &unit);
         let _ = &self_exe; // ownership is by construction (same user manager)
-        if unit_active || !sup_pids.is_empty() {
+        let crashed = no_live_dir && sup_pids.is_empty();
+        if unit_active && !crashed {
+            continue;
+        }
+        if !crashed && !sup_pids.is_empty() {
             continue;
         }
         tracing::info!("stale limits scope {unit}: stopping");

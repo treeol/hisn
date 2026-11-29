@@ -4800,8 +4800,11 @@ fn run_supervisor_inner(
     // Bind the control socket NOW, before run_session's heavy
     // phases (namespaces, helpers): the dir is already visible to
     // `ls`, so a fresh client must be able to connect immediately.
-    let listener = bind_socket(&sdir.socket_path())?;
-    let result = run_session(SessionStart {
+    // A bind failure must flow through the same cleanup the
+    // run_session failure path uses (keep-as-stopped/remove).
+    let bind_result = bind_socket(&sdir.socket_path());
+    let result = match bind_result {
+        Ok(listener) => run_session(SessionStart {
         args: &args,
         policy,
         plan,
@@ -4823,7 +4826,9 @@ fn run_supervisor_inner(
         ready_fd,
         limits: prep.limits,
         listener,
-    });
+        }),
+        Err(e) => Err(e),
+    };
     // 0.4.0 step 5 / O3: keep the dir as stopped if the session was stopped
     // (hisn stop or idle expiry). Otherwise remove it (normal exit).
     let end = result.as_ref().ok().map(|e| {
@@ -6186,7 +6191,11 @@ struct SessionControlArgs<'a> {
     /// 0.6.7: resolved upstream from prepare (never re-read from the env).
     ssh_upstream: Option<String>,
     session_id: &'a str,
-    /// The listener, bound at publish time (see `SessionStart`).
+    /// The listener, bound at publish time. `None` only for the
+    /// (currently nonexistent) case of start_control being called
+    /// without run_supervisor_inner — the bind fallback is kept
+    /// only so any future caller does not reintroduce a race
+    /// silently; there is no other caller today.
     listener: Option<UnixListener>,
 }
 
@@ -6203,6 +6212,8 @@ struct SessionControl {
 fn start_control(a: &mut SessionControlArgs<'_>) -> Result<SessionControl> {
     let ssh_agent_expose = "/run/ssh-agent.sock";
     let mut ssh_proxy_listener = a.ssh_proxy_listener.take();
+    // Single caller (run_session always passes the published-time
+    // listener); the None fallback keeps any future caller honest.
     let listener = match a.listener.take() {
         Some(l) => l,
         None => bind_socket(&a.sdir.socket_path())?,
@@ -7286,22 +7297,26 @@ mod tests {
         // is visible (via `ls`), a client must be able to
         // connect. `UnixListener::bind` alone is enough — the
         // backlog holds the connection until `serve` spawns.
-        let dir = std::env::temp_dir().join(format!(
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = Guard(std::env::temp_dir().join(format!(
             "hisn-bind-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("control.sock");
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("control.sock");
         let _listener = super::bind_socket(&path).unwrap();
         let stream = std::os::unix::net::UnixStream::connect(&path)
             .expect("connect to a bound-but-unserved socket succeeds");
         drop(stream);
-        std::fs::remove_dir_all(&dir).unwrap();
-        let _ = path;
     }
 
     #[test]

@@ -965,7 +965,7 @@ pub fn pidfd_alive(pidfd: RawFd) -> bool {
     if !exists {
         return false;
     }
-    pidfd_exited(pidfd) == false
+    !pidfd_exited(pidfd)
 }
 
 /// Has the process behind `pidfd` exited? Poll-based, fail-closed:

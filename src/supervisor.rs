@@ -3867,10 +3867,8 @@ fn run_limits_scoped(
             if let Some(os) = &orig_stderr {
                 keep.push(os.as_raw_fd());
             }
-            if let Some(rfd) = args.ready_fd {
-                if rfd >= 3 {
-                    keep.push(rfd);
-                }
+            if let Some(rfd) = args.ready_fd.filter(|&r| r >= 3) {
+                keep.push(rfd);
             }
             sys::close_all_except(&keep);
             // SAFETY: fds 0-2 reopened from /dev/null (same as
@@ -4070,7 +4068,7 @@ fn read_line_from(fd: &OwnedFd) -> String {
         }
         // `.max(1)`: the last millisecond must not become a
         // 0-timeout busy-spin (fd-ownership review).
-        let ms = (deadline - now).as_millis().min(1000).max(1) as libc::c_int;
+        let ms = (deadline - now).as_millis().clamp(1, 1000) as libc::c_int;
         let mut p = [libc::pollfd {
             fd: fd.as_raw_fd(),
             events: libc::POLLIN,

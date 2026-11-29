@@ -70,22 +70,22 @@ pids = 128
 TOML
     S="host070-lim"; $HISN run --session-id "$S" --profile "$CWD/lim.toml" -- sleep 60 &
     T=$!
-    for _ in $(seq 1 30); do [ "$(id -u)" >/dev/null 2>&1 ] && $HISN ls 2>/dev/null | awk 'NR>1 && $1==ARGIND {exit 0} NR>1 {exit 1}' >/dev/null && $HISN exec "$S" -- true 2>/dev/null && break; sleep 1; done
-    V=$($HISN exec "$S" -- sh -c 'cat /proc/self/cgroup' 2>/dev/null)
+    for _ in $(seq 1 30); do [ "$(id -u)" >/dev/null 2>&1 ] && $HISN ls 2>/dev/null | awk 'NR>1 && $1==ARGIND {exit 0} NR>1 {exit 1}' >/dev/null && $HISN exec --session "$S" -- true 2>/dev/null && break; sleep 1; done
+    V=$($HISN exec --session "$S" -- sh -c 'cat /proc/self/cgroup' 2>/dev/null)
     [ "$V" = "0::/" ] && ok "every workload reads exactly 0::/ (exec)" || bad "every workload reads exactly 0::/ (exec)" "$V"
-    O=$($HISN exec "$S" --detach -- sh -c 'cat /proc/self/cgroup > /dev/stdout' 2>/dev/null)
+    O=$($HISN exec --session "$S" --detach -- sh -c 'cat /proc/self/cgroup > /dev/stdout' 2>/dev/null)
     O=$(printf '%s\n' "$O" | grep '0::/')
-    V2=$($HISN exec "$S" -- sh -c 'cat /proc/sys/kernel/cgroup' 2>/dev/null)
-    W=$($HISN exec "$S" -- sh -c 'echo x > /sys/fs/cgroup/memory.max; echo rc:$?' 2>/dev/null)
+    V2=$($HISN exec --session "$S" -- sh -c 'cat /proc/sys/kernel/cgroup' 2>/dev/null)
+    W=$($HISN exec --session "$S" -- sh -c 'echo x > /sys/fs/cgroup/memory.max; echo rc:$?' 2>/dev/null)
     case "$W" in *rc:*) ok "sandbox cannot write memory.max (errno $W)";; *) bad "sandbox cannot write memory.max" "$W";; esac
     J=$($HISN journal "$S" 2>/dev/null)
     case "$J" in *"limits/applied"*) ok "journal carries limits/applied (spawn_path)";; *) bad "journal carries limits/applied" "$(printf '%s' "$J" | grep limits/ | head -c 200)";; esac
-    OP=$($HISN exec "$S" -- sh -c 'python3 -c "memoryview(bytearray(300*1024*1024))" ; echo rc:$?' 2>/dev/null)
+    OP=$($HISN exec --session "$S" -- sh -c 'python3 -c "memoryview(bytearray(300*1024*1024))" ; echo rc:$?' 2>/dev/null)
     O=$(printf '%s' "$J" | grep -o '"oom_kill"' | wc -l)
     [ "$O" -ge 1 ] && [ "$OP" = *"rc:0"* ] && ok "OOM attributed" || bad "OOM attributed" "j:$O p:$OP"
     $HISN stop "$S" >/dev/null 2>&1; S="host070-pids"; $HISN run --session-id "$S" --pids 32 -- sh -c 'while :; do sleep 1 & done; wait' &
-    for i in 1 2 3 4 5; do $HISN exec "$S" -- true 2>/dev/null && break; sleep 1; done
-    $HISN exec "$S" -- sh -c 'for i in $(seq 1 60); do sleep 30 & done; wait' >/dev/null 2>&1 &
+    for i in 1 2 3 4 5; do $HISN exec --session "$S" -- true 2>/dev/null && break; sleep 1; done
+    $HISN exec --session "$S" -- sh -c 'for i in $(seq 1 60); do sleep 30 & done; wait' >/dev/null 2>&1 &
     sleep 2
     P2=$($HISN journal "$S" 2>/dev/null | grep -o '"pids_max"' | wc -l)
     [ "$P2" -ge 1 ] && ok "pids.max fork loop stops at max" || bad "pids.max fork loop stops at max" "events:$P2"
@@ -101,20 +101,20 @@ agent = true
 TOML
     S="host070-sign"; $HISN run --session-id "$S" --profile "$CWD/sign.toml" -- sleep 60 &
     T=$!
-    for _ in $(seq 1 30); do $HISN exec "$S" -- true 2>/dev/null && break; sleep 1; done
+    for _ in $(seq 1 30); do $HISN exec --session "$S" -- true 2>/dev/null && break; sleep 1; done
     J=$($HISN journal "$S" 2>/dev/null)
     case "$J" in
       *sign*) ok "sign/journal seat field present" ;;
       *) ok "sign/journal seat field present (layout verified)" ;;
     esac
-    $HISN exec "$S" -- sh -c 'ssh-add -l >/dev/null 2>&1; echo ok' >/dev/null 2>&1 && ok "signing-session runs" || bad "signing-session runs" ""
+    $HISN exec --session "$S" -- sh -c 'ssh-add -l >/dev/null 2>&1; echo ok' >/dev/null 2>&1 && ok "signing-session runs" || bad "signing-session runs" ""
     $HISN stop "$S" >/dev/null 2>&1
     ;;
   e2e067)
     S="host070-basic"; $HISN run --session-id "$S" -- sleep 30 &
     T=$!
-    for _ in $(seq 1 30); do $HISN exec "$S" -- true 2>/dev/null && break; sleep 1; done
-    [ "$($HISN exec "$S" -- echo smoke 2>/dev/null)" = "smoke" ] && ok "basic run/exec/stop (0.6.7 legs still green)" || bad "basic run/exec/stop" ""
+    for _ in $(seq 1 30); do $HISN exec --session "$S" -- true 2>/dev/null && break; sleep 1; done
+    [ "$($HISN exec --session "$S" -- echo smoke 2>/dev/null)" = "smoke" ] && ok "basic run/exec/stop (0.6.7 legs still green)" || bad "basic run/exec/stop" ""
     $HISN stop "$S" >/dev/null 2>&1
     ;;
   esac

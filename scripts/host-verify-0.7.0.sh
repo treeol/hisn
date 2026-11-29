@@ -182,7 +182,13 @@ PY
     }
     trap 'sign_cleanup; for s in $($HISN ls </dev/null 2>/dev/null | awk "NR>1 && \$1~/^host070-/{print \$1}"); do $HISN stop "$s" >/dev/null 2>&1; done' TERM INT HUP EXIT
     ssh-keygen -t ed25519 -f "$AGENT_DIR/key" -N "" -q 2>/dev/null || { echo "INFO  ssh-keygen failed to create a key; sign leg skips"; echo "E2E: pass=$P fail=$F skip=1"; exit 0; }
-    eval "$(ssh-agent -s -a "$AGENT_DIR/agent.sock" -D >/dev/null 2>&1)" || { echo "INFO  ssh-agent failed to start; sign leg skips"; echo "E2E: pass=$P fail=$F skip=1"; exit 0; }
+    # `ssh-agent -D` daemonizes and never returns, so it can
+    # never be run inside `$(...)`: start it detached and read
+    # its env from the log. (That form hung the leg for an hour.)
+    (ssh-agent -s -a "$AGENT_DIR/agent.sock" -D >"$AGENT_DIR/env" 2>&1 &)
+    for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$AGENT_DIR/env" ] && [ -S "$AGENT_DIR/agent.sock" ] && break; sleep 0.3; done
+    [ -S "$AGENT_DIR/agent.sock" ] || { echo "INFO  ssh-agent failed to create its socket; sign leg skips"; echo "E2E: pass=$P fail=$F skip=1"; exit 0; }
+    eval "$(cat "$AGENT_DIR/env")"
     AGENT_PID="$SSH_AGENT_PID"
     ssh-add "$AGENT_DIR/key" >/dev/null 2>&1
     # Positive control: the host agent must list exactly our key.

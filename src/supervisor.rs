@@ -920,7 +920,10 @@ impl Shared {
     /// exited during the walk and the pid may have been reused
     /// for a different process, whose appearance in `exec_seats`
     /// would otherwise let the dead process's client be blamed
-    /// as the new owner.
+    /// as the new owner. "Dead" includes zombies (`pidfd_alive`
+    /// poll-reports), which covers a connector that exits and
+    /// leaves a child holding the socket: the pidfd stays pinned
+    /// to the dead connector.
     /// `pidfd: None` (kernel < 6.5, `SO_PEERPIDFD` unsupported)
     /// is the documented degraded fallback: the credential walk
     /// alone, exactly as 0.6.7.
@@ -7018,6 +7021,38 @@ pub fn client_request(session_arg: &str, req: &Value) -> Result<Value> {
 mod tests {
     // ---- 0.6.4 A1: detached exec
 
+    /// `classify_peer_pidfd`: only ENOPROTOOPT/EOPNOTSUPP degrade;
+    /// ESRCH (peer exited and was reaped before accept) and
+    /// everything else fail closed.
+    #[test]
+    fn classify_peer_pidfd_table() {
+        let err = |code| std::io::Error::from_raw_os_error(code);
+        assert!(matches!(
+            crate::ssh_agent::classify_peer_pidfd(Ok(unsafe {
+                std::os::fd::OwnedFd::from_raw_fd(
+                    libc::dup(libc::STDERR_FILENO),
+                )
+            })),
+            crate::ssh_agent::PidfdClass::Pinned(_)
+        ));
+        assert!(matches!(
+            crate::ssh_agent::classify_peer_pidfd(Err(err(libc::ENOPROTOOPT))),
+            crate::ssh_agent::PidfdClass::Degraded
+        ));
+        assert!(matches!(
+            crate::ssh_agent::classify_peer_pidfd(Err(err(libc::EOPNOTSUPP))),
+            crate::ssh_agent::PidfdClass::Degraded
+        ));
+        assert!(matches!(
+            crate::ssh_agent::classify_peer_pidfd(Err(err(libc::ESRCH))),
+            crate::ssh_agent::PidfdClass::Failed
+        ));
+        assert!(matches!(
+            crate::ssh_agent::classify_peer_pidfd(Err(err(libc::EMFILE))),
+            crate::ssh_agent::PidfdClass::Failed
+        ));
+    }
+
     /// The `validate_walk_pidfd` protocol, exercised with a real
     /// child: a pidfd pinned to a still-alive child keeps the
     /// attribution (covers a detached exec sign); the same child
@@ -7051,24 +7086,36 @@ mod tests {
         assert_eq!(a.exec_id.as_deref(), Some("e-7"));
         assert!(a.attributed);
         assert_eq!(r, Some(crate::seats::Role::Owner));
-        // Kill and wait the child; a new process may reuse the pid.
+        // Kill the child but do NOT wait: it becomes a zombie.
+        // poll(POLLIN) reports a zombie's pidfd readable, so a
+        // zombie is dead — the last reviewer concern.
         let mut child = child;
         let _ = child.kill();
-        let _ = child.wait();
+        // Give the child a beat to exit (it may still be stopping).
+        std::thread::sleep(std::time::Duration::from_millis(50));
         let (a2, r2) = crate::supervisor::Shared::validate_walk_pidfd(Some(&pfd), alive);
         assert!(!a2.attributed);
         assert!(a2.seat.is_none() && a2.exec_id.is_none());
         assert!(r2.is_none());
+        let _ = child.wait();
         // None = degraded fallback: kept untouched, as 0.6.7.
+        // The value passed is *attributed*, so the assertion
+        // distinguishes "kept" from "discarded".
         let (a3, r3) = crate::supervisor::Shared::validate_walk_pidfd(
             None,
             (
-                crate::ssh_agent::Attribution::unattributed(),
-                None,
+                crate::ssh_agent::Attribution {
+                    seat: Some("alice".into()),
+                    exec_id: Some("e-7".into()),
+                    attributed: true,
+                },
+                Some(crate::seats::Role::Owner),
             ),
         );
-        assert!(!a3.attributed);
-        assert!(r3.is_none());
+        assert!(a3.attributed);
+        assert_eq!(a3.seat.as_deref(), Some("alice"));
+        assert_eq!(a3.exec_id.as_deref(), Some("e-7"));
+        assert_eq!(r3, Some(crate::seats::Role::Owner));
         assert!(AsRawFd::as_raw_fd(&pfd) >= 0);
     }
 

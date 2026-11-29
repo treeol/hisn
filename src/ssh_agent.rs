@@ -481,6 +481,27 @@ pub fn bind_proxy_socket(socket_path: &Path) -> Result<UnixListener> {
 /// the fallback is the credential walk alone, as documented.
 pub type AttributionFn = Arc<dyn Fn(i32, Option<&std::os::fd::OwnedFd>) -> (Attribution, Option<Role>) + Send + Sync>;
 
+/// Block 4: classify the result of `peer_pidfd` on one socket.
+pub(crate) enum PidfdClass {
+    Pinned(OwnedFd),
+    /// Kernel lacks `SO_PEERPIDFD` (< 6.5): the documented degraded
+    /// path is the credential walk alone (0.6.7).
+    Degraded,
+    /// Any other failure (ESRCH — peer exited and was reaped
+    /// before accept; EMFILE; …): fail closed, unattributed.
+    Failed,
+}
+
+pub(crate) fn classify_peer_pidfd(r: std::io::Result<OwnedFd>) -> PidfdClass {
+    match r {
+        Ok(p) => PidfdClass::Pinned(p),
+        Err(e) => match e.raw_os_error() {
+            Some(libc::ENOPROTOOPT) | Some(libc::EOPNOTSUPP) => PidfdClass::Degraded,
+            _ => PidfdClass::Failed,
+        },
+    }
+}
+
 /// Start the accept loop on a bound listener. Spawns a thread that accepts
 /// connections and handles them with filtering. Called **after**
 /// `unshare(NEWUSER)`: `unshare` fails with `EINVAL` in a multithreaded
@@ -520,45 +541,57 @@ pub fn spawn_accept_loop(
                     // is a bind mount (do_forward), so the peer is the real
                     // in-sandbox client.
                     let fd = std::os::unix::io::AsRawFd::as_raw_fd(&s);
-                    // Block 4: pin the peer by pidfd at accept.
-                    // ENOPROTOOPT/EOPNOTSUPP (kernel < 6.5) ⇒ None:
-                    // the credential walk alone, as documented.
-                    let peer_pidfd = match crate::sys::peer_pidfd(fd) {
-                        Ok(p) => Some(p),
-                        Err(_) => None,
-                    };
                     let (attr, role, resolver) = match &attribute {
                         Some(f) => {
                             let peer_pid =
                                 crate::sys::peer_cred(fd).map(|(p, _)| p).unwrap_or(-1);
-                            let (at, ro) = f(peer_pid, peer_pidfd.as_ref());
-                            // Re-check per sign: pidfd liveness
-                            // PLUS the role re-walk (closing the
-                            // walk-time reuse window; the re-walk
-                            // is kept for role re-evaluation).
-                            let ff = Arc::clone(f);
-                            let pf_raw = peer_pidfd.as_ref().map(|p| p.as_raw_fd());
-                            let resolver: RoleResolver = Arc::new(move || {
-                                if let Some(r) = pf_raw {
-                                    if !crate::sys::pidfd_alive(r) {
-                                        return None;
-                                    }
-                                    // Dup so the OwnedFd we hand over
-                                    // closes its own copy; the
-                                    // original stays with the worker.
-                                    // SAFETY: dup of a valid pidfd.
-                                    let dup = unsafe { libc::dup(r) };
-                                    if dup < 0 {
-                                        return None;
-                                    }
-                                    // SAFETY: dup returned a fresh fd.
-                                    let pf = unsafe { OwnedFd::from_raw_fd(dup) };
-                                    ff(peer_pid, Some(&pf)).1
-                                } else {
-                                    ff(peer_pid, None).1
+                            // Block 4: pin the peer by pidfd at accept.
+                            // Only ENOPROTOOPT/EOPNOTSUPP (kernel < 6.5)
+                            // degrade to the documented 0.6.7 walk; any
+                            // other error (ESRCH — peer exited and was
+                            // reaped before accept, EMFILE, …) fails
+                            // closed to unattributed, never the walk.
+                            let mut failed_closed = false;
+                            let peer_pidfd = match classify_peer_pidfd(crate::sys::peer_pidfd(fd)) {
+                                PidfdClass::Pinned(p) => Some(p),
+                                PidfdClass::Degraded => None,
+                                PidfdClass::Failed => {
+                                    failed_closed = true;
+                                    None
                                 }
-                            });
-                            (at, ro, Some(resolver))
+                            };
+                            if failed_closed {
+                                tracing::warn!(
+                                    "ssh-agent proxy [{session_id}]: peer_pidfd failed; failing closed"
+                                );
+                                let dead: RoleResolver = Arc::new(|| None);
+                                (Attribution::unattributed(), None, Some(dead))
+                            } else if !matches!(peer_pidfd, Some(_)) {
+                                // Degraded only (Failed returned above).
+                                let (at, ro) = f(peer_pid, None);
+                                let ff = Arc::clone(f);
+                                let resolver: RoleResolver =
+                                    Arc::new(move || ff(peer_pid, None).1);
+                                (at, ro, Some(resolver))
+                            } else {
+                                let p = peer_pidfd.unwrap();
+                                let (at, ro) = f(peer_pid, Some(&p));
+                                // Re-check per sign: pidfd liveness
+                                // PLUS the role re-walk (closing the
+                                // walk-time reuse window; the re-walk
+                                // is kept for role re-evaluation).
+                                // The pidfd is moved into the closure:
+                                // it lives as long as the worker, no
+                                // escaping raw fd.
+                                let ff = Arc::clone(f);
+                                let resolver: RoleResolver = Arc::new(move || {
+                                    if !crate::sys::pidfd_alive(p.as_raw_fd()) {
+                                        return None;
+                                    }
+                                    ff(peer_pid, Some(&p)).1
+                                });
+                                (at, ro, Some(resolver))
+                            }
                         }
                         None => (Attribution::unattributed(), None, None),
                     };

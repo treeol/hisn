@@ -950,10 +950,35 @@ pub fn peer_pidfd(fd: RawFd) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(out) })
 }
 
-/// Is the process behind `pidfd` still alive (signal 0 via the pidfd)?
+/// Is the process behind `pidfd` still alive? Two checks, both
+/// required: `pidfd_send_signal(0)` must succeed AND a
+/// `poll(POLLIN)` on the pidfd must not be readable. The poll is
+/// what treats a zombie as dead: `pidfd_send_signal(0)` succeeds
+/// while the process is a zombie, but poll reports the pidfd
+/// readable as soon as the process exits — the `SO_PEERPIDFD`
+/// fd-passing case where the connector exits and a child keeps
+/// the socket (plan §6: "if the connector exits, pidfd_alive
+/// false ⇒ refused").
 pub fn pidfd_alive(pidfd: RawFd) -> bool {
     // SAFETY: signal 0 performs only the permission/existence check.
-    unsafe { libc::syscall(libc::SYS_pidfd_send_signal, pidfd, 0, 0usize, 0) == 0 }
+    let exists = unsafe { libc::syscall(libc::SYS_pidfd_send_signal, pidfd, 0, 0usize, 0) == 0 };
+    if !exists {
+        return false;
+    }
+    poll_pidfd_readable(pidfd) == false
+}
+
+/// Non-blocking poll: is the pidfd readable (process exited)?
+/// False on any error (fail closed: unreadable pidfd = alive).
+fn poll_pidfd_readable(pidfd: RawFd) -> bool {
+    // SAFETY: valid pointer to a single pollfd for a live fd.
+    let mut pfd = libc::pollfd {
+        fd: pidfd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let r = unsafe { libc::poll(&mut pfd, 1, 0) };
+    r == 1 && (pfd.revents & libc::POLLIN) != 0
 }
 
 /// 0.4.1 step 2: wait until `cond` is true, checking immediately and then on

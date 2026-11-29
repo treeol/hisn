@@ -484,9 +484,12 @@ git worktree remove --force "$OLDDIR" >/dev/null 2>&1
 git worktree prune >/dev/null 2>&1
 say "worktrees left: $(git worktree list | wc -l) (1 = only the repo itself)"
 # R8 (end-state): `hisn ls` must be back to its starting state —
-# the session-id set must be exactly the starting set (no
-# host070- sessions, no sessions added or removed, and a
-# `hisn ls` failure to read is FAIL, never PASS).
+# every session that was listed at the start is still listed
+# (no session was removed), no host070- session is left, and a
+# `hisn ls` failure to read is FAIL, never PASS. Sessions that
+# STARTED during the run and are not host070- ones are not this
+# script's business (foreign users/tests on a shared host), so
+# they are not flagged here.
 STEPS=$((STEPS + 1))
 LS_END=$("$HISN" ls < /dev/null 2>/dev/null)
 LS_END_RC=$?
@@ -496,10 +499,11 @@ else
   IDS_START=$(printf '%s\n' "$LS_START" | awk 'NR>1 {print $1}' | sort)
   IDS_END=$(printf '%s\n' "$LS_END" | awk 'NR>1 {print $1}' | sort)
   LEFT2=$(printf '%s\n' "$IDS_END" | grep '^host070-' | head)
-  if [ -z "$LEFT2" ] && [ "$IDS_START" = "$IDS_END" ]; then
+  REMOVED=$(comm -23 <(printf '%s\n' "$IDS_START") <(printf '%s\n' "$IDS_END") | head)
+  if [ -z "$LEFT2" ] && [ -z "$REMOVED" ]; then
     PASS=$((PASS + 1)); say "step end-state: PASS (hisn ls back to starting state)"
   else
-    FAIL=$((FAIL + 1)); say "step end-state: FAIL (left: $LEFT2; started: [$(printf '%s' "$IDS_START" | tr '\n' ' ')], ended: [$(printf '%s' "$IDS_END" | tr '\n' ' ')])"
+    FAIL=$((FAIL + 1)); say "step end-state: FAIL (left: $LEFT2; removed: [$(printf '%s' "$REMOVED" | tr '\n' ' ')])"
   fi
 fi
 say "log=$LOGDIR"

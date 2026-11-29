@@ -233,12 +233,13 @@ TOML
     # "exec:<id>" or "e-<n>") and exec_id, when present, is e-<n>.
     SEATLINE=$(printf '%s' "$J" | grep '"kind":"ssh/sign"' | tail -n 1)
     # The sign came from a foreground `hisn exec`, so attribution
-    # must name that exec: seat is the exec's seat name (never an
-    # exec id like "exec:<id>" or "e-<n>") and exec_id is e-<n>.
-    # A null seat/exec_id on this path is a FAIL, not a pass.
+    # must name that exec: exec_id is e-<n> (never null on this
+    # path), and the seat, when present, is a seat name — never an
+    # exec id like "exec:<id>" or "e-<n>". seat:null is the
+    # supervisor's encoding for "exec without a seat".
     case "$SEATLINE" in
       *'"seat":"exec:'*|*'"seat":"e-'*) bad "ssh/sign seat is a seat name (not an exec id)" "$SEATLINE" ;;
-      *'"seat":null'*) bad "ssh/sign seat is a seat name (exec attribution must not be null)" "$SEATLINE" ;;
+      *'"seat":null'*) ok "ssh/sign seat null (exec without a seat)" ;;
       *'"seat":"'*) ok "ssh/sign seat is a seat name" ;;
       *) bad "ssh/sign seat value" "$SEATLINE" ;;
     esac

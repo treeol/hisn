@@ -947,7 +947,7 @@ pub enum WorkloadTree {
     Exec(u64),
 }
 
-/// The 4 attribution rule, pure: given the list of live
+/// The §4 attribution rule, pure: given the list of live
 /// workload trees (main counts — a lone exec next to a running
 /// main command is *not* blamed), returns `Some("e-<n>")` iff
 /// exactly one tree is alive in total AND it is an exec, else

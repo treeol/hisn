@@ -980,13 +980,15 @@ impl Shared {
     /// must still be counted as the only tree alive at the event.
     /// Order: main → services (sorted) → execs (by id) →
     /// recent exits (most recent first, deduplicated).
-    /// One workload tree in `session/` for §4 OOM attribution.
-    /// Typed so an exec id and a service name can never be
-    /// confused: an exec is `Exec(u64)` (never a string), a
-    /// service is `Service(String)` (any name, including `e-*`),
-    /// and `attribute_oom` only ever returns `Some` for a lone
-    /// `Exec`. (Gate: `starts_with("e-")` string matching let a
-    /// service named `e-worker` be blamed as exec `e-worker`.)
+    /// live exec in the exec table, PLUS execs that left the
+    /// table in the last 5 s (`recent_exits`): an OOM victim is
+    /// removed from the table when its exit is processed, tens
+    /// of ms after the kernel's kill and usually before the
+    /// 100 ms watcher sees the `oom_kill` increase — the victim
+    /// must still be counted as the only tree alive at the event.
+    /// Order: main → services (sorted) → execs (by id) →
+    /// recent exits (most recent first, deduplicated).
+    /// Typed: a service named `e-*` is `Service`, never `Exec`.
     pub fn live_workload_trees(&self, has_main_command: bool) -> Vec<crate::limits::WorkloadTree> {
         let mut trees: Vec<crate::limits::WorkloadTree> = Vec::new();
         if has_main_command {
@@ -1011,8 +1013,7 @@ impl Shared {
         {
             let mut recent = self.recent_exits.lock().expect("recent_exits");
             let now = std::time::Instant::now();
-            let cutoff = now.checked_sub(std::time::Duration::from_secs(5)).unwrap_or(now);
-            recent.retain(|(t, _)| *t >= cutoff);
+            Self::retain_recent_exits(&mut recent, now, 5);
             // Most recent first.
             for (_, id) in recent.iter().rev() {
                 let t = crate::limits::WorkloadTree::Exec(*id);
@@ -1022,6 +1023,24 @@ impl Shared {
             }
         }
         trees
+    }
+
+    /// Testable core of the recent-exit pruning, shared by
+    /// `live_workload_trees` and the unit tests. Never panics on
+    /// clock underflow: `saturating_duration_since` keeps
+    /// everything when `checked_sub` would underflow (uptime < the
+    /// window), and the cutoff pruning only runs when the
+    /// subtraction succeeds.
+    pub fn retain_recent_exits(
+        recent: &mut Vec<(std::time::Instant, u64)>,
+        now: std::time::Instant,
+        window_secs: u64,
+    ) {
+        let window = std::time::Duration::from_secs(window_secs);
+        recent.retain(|(t, _)| now.saturating_duration_since(*t) <= window);
+        if let Some(cutoff) = now.checked_sub(window) {
+            recent.retain(|(t, _)| *t >= cutoff);
+        }
     }
 
     /// Record that exec `exec_id` just left the exec table
@@ -5379,7 +5398,6 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
                 if d.is_some_and(|d| d > 0) {
                     // 4 attribution via the single tested pure
                     // function (Gate B3: no divergent inline copy).
-                    // Moved into `emit` below.
                     emit(d.unwrap_or(0), &mut prev, cur);
                 }
             }
@@ -5388,8 +5406,7 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
             // session within one 100 ms tick) must still get its
             // `limits/oom` record (Gate: sub-100 ms OOM).
             let cur = crate::limits::read_oom_kill_fd(&cg_oom);
-            if crate::limits::counter_delta(prev, cur).is_some_and(|d| d > 0) {
-                let d = crate::limits::counter_delta(prev, cur).unwrap_or(0);
+            if let Some(d) = crate::limits::counter_delta(prev, cur).filter(|&d| d > 0) {
                 emit(d, &mut prev, cur);
             }
         }));
@@ -7984,15 +8001,20 @@ mod tests {
     #[test]
     fn recent_exits_cutoff_never_underflows() {
         // `Instant::now() - Duration::from_secs(5)` panics on
-        // hosts with <5s uptime; the checked form is `Some` on
-        // any real host and the unwrap_or fallback is `now`.
+        // hosts with <5s uptime. The production path is
+        // retain_recent_exits(): a window larger than the uptime
+        // must keep every entry, not drop it.
         let now = std::time::Instant::now();
-        let cutoff = now
-            .checked_sub(std::time::Duration::from_secs(5))
-            .unwrap_or(now);
-        assert!(cutoff <= now);
-        // The fallback (checked_sub None) keeps everything.
-        assert!(cutoff == now || cutoff < now);
+        let mut recent = vec![
+            (now.checked_sub(std::time::Duration::from_millis(1)).unwrap_or(now), 1u64),
+            (now.checked_sub(std::time::Duration::from_millis(50)).unwrap_or(now), 2u64),
+        ];
+        Shared::retain_recent_exits(&mut recent, now, u64::MAX);
+        assert_eq!(recent.len(), 2, "underflow must keep everything");
+        // A normal window still prunes old entries.
+        let mut old = vec![(now.checked_sub(std::time::Duration::from_secs(10)).unwrap_or(now), 3u64)];
+        Shared::retain_recent_exits(&mut old, now, 5);
+        assert!(old.is_empty());
     }
 
     #[test]

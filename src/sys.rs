@@ -435,7 +435,17 @@ pub fn descendants_of(root: i32) -> io::Result<Vec<i32>> {
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no PPid line"))?;
                 parent_of.insert(pid, pp);
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            // A pid that vanished between readdir and the read is
+            // skipped, not an error: its /proc entry is gone and
+            // the parent map simply does not include it. Both
+            // NotFound (entry removed) and Uncategorized/ESRCH
+            // ("No such process") happen for racing exits.
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    || err.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                ()
+            }
             Err(err) => return Err(err),
         }
     }

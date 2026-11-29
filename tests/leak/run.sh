@@ -4723,11 +4723,14 @@ for s in json.load(sys.stdin)["sessions"]:
             cleanup_lim_sessions "limoom-$$"
           else
             # One exec allocating and holding well past 64M.
-            # `head > /dev/null` streams and never holds the bytes;
-            # python touches every page so cgroup memory actually
-            # grows past the limit.
+            # Touching every page is essential: a lazy `bytearray`
+            # is virtual until faulted and may never exceed the
+            # limit (the OOM then never fires and the case fails
+            # vacuously).
             LIM_OOM_EXPO=$(timeout 30 "$HISN" exec --session "limoom-$$" -- \
-              python3 -c 'b=bytearray(200*1024*1024); [exec("for i in range(0,len(b),4096): b[i]=1")] if False else None; b[0]=1; import time; time.sleep(5)' </dev/null 2>&1) || true
+              python3 -c 'b=bytearray(200*1024*1024); [exec("")] if False else None;
+for i in range(0, len(b), 4096): b[i]=1
+import time; time.sleep(5)' </dev/null 2>&1) || true
             sleep 3
             LIM_OOM_J=$("$HISN" journal --session "limoom-$$" --json 2>/dev/null | python3 -c '
 import json, sys
@@ -4779,7 +4782,9 @@ EOF
             cleanup_lim_sessions "limu-$$"
           else
             LIM_U_EXPO=$(timeout 30 "$HISN" exec --session "limu-$$" -- \
-              python3 -c 'b=bytearray(200*1024*1024); b[0]=1; import time; time.sleep(5)' </dev/null 2>&1) || true
+              python3 -c 'b=bytearray(200*1024*1024);
+for i in range(0, len(b), 4096): b[i]=1
+import time; time.sleep(5)' </dev/null 2>&1) || true
             sleep 3
             LIM_U_J=$("$HISN" journal --session "limu-$$" --json 2>/dev/null | python3 -c '
 import json, sys
@@ -4852,7 +4857,9 @@ for line in sys.stdin:
         # command's fate. `head -c 200M /dev/zero > /dev/null` as
         # the main command — allocation past 64M, then OOM kill.
         timeout 30 "$HISN" run --policy "$LIM_S_POL" --session-id "lims-$$" --memory 64M -- \
-          python3 -c 'b=bytearray(300*1024*1024); b[0]=1; import time; time.sleep(5)' </dev/null >"$WORK/lims.out" 2>"$WORK/lims.err" || true
+          python3 -c 'b=bytearray(300*1024*1024);
+for i in range(0, len(b), 4096): b[i]=1
+import time; time.sleep(5)' </dev/null >"$WORK/lims.out" 2>"$WORK/lims.err" || true
         LIM_S_CAUSE=$("$HISN" journal --session "lims-$$" --json 2>/dev/null | python3 -c '
 import json, sys
 for line in sys.stdin:

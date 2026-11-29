@@ -4805,27 +4805,27 @@ fn run_supervisor_inner(
     let bind_result = bind_socket(&sdir.socket_path());
     let result = match bind_result {
         Ok(listener) => run_session(SessionStart {
-        args: &args,
-        policy,
-        plan,
-        initial: prep.grants,
-        sdir: &sdir,
-        roots: prep.roots,
-        uid,
-        gid,
-        username: &facts.username,
-        allow_host_abstract,
-        verbose,
-        risk_entries: &risk_entries,
-        services: &prep.services,
-        forwards: &prep.forwards,
-        host_services: &prep.host_services,
-        ssh: prep.ssh.as_ref(),
-        session_id: &id,
-        declared_env: &declared_env,
-        ready_fd,
-        limits: prep.limits,
-        listener,
+            args: &args,
+            policy,
+            plan,
+            initial: prep.grants,
+            sdir: &sdir,
+            roots: prep.roots,
+            uid,
+            gid,
+            username: &facts.username,
+            allow_host_abstract,
+            verbose,
+            risk_entries: &risk_entries,
+            services: &prep.services,
+            forwards: &prep.forwards,
+            host_services: &prep.host_services,
+            ssh: prep.ssh.as_ref(),
+            session_id: &id,
+            declared_env: &declared_env,
+            ready_fd,
+            limits: prep.limits,
+            listener,
         }),
         Err(e) => Err(e),
     };
@@ -7293,10 +7293,16 @@ mod tests {
 
     #[test]
     fn bound_socket_accepts_connects_before_serve_starts() {
-        // The publish-before-bind fix: the moment a session dir
-        // is visible (via `ls`), a client must be able to
-        // connect. `UnixListener::bind` alone is enough — the
-        // backlog holds the connection until `serve` spawns.
+        // Premise check at the kernel level: the supervisor
+        // binds the control listener at publish time, and a
+        // client's connect() must complete against a bound but
+        // not-yet-served socket (backlog holds it). The
+        // session-level regression coverage for the
+        // publish-before-bind ordering is the L1c/L24/L35
+        // cases in tests/leak/run.sh (fresh detached session
+        // then immediate exec), not this test.
+        // This test would NOT catch a regression that moved the
+        // bind back into start_control; the leak cases do.
         struct Guard(std::path::PathBuf);
         impl Drop for Guard {
             fn drop(&mut self) {

@@ -4777,12 +4777,14 @@ for s in json.load(sys.stdin)["sessions"]:
           timeout 30 "$HISN" exec --session "limcrash-$$" -- sleep 120 >/dev/null 2>&1 &
           SLEEPER_PID=$!
           sleep 1
-          # Positive control: poll until the sleeper's host pid
-          # is in session/, and the scope is ACTIVE.
+          # Positive control: poll until a sleeper is in session/
+          # (read from the scope's own cgroup.procs — the host
+          # sleep is not a descendant of the `hisn exec` client)
+          # and the scope is ACTIVE.
           limcrash_ctrl=0
           for i in 1 2 3 4 5; do
-            SLEEPER_SANDBOX=$(pgrep -P $SLEEPER_PID 2>/dev/null | head -n 1)
-            [ -n "$SLEEPER_SANDBOX" ] && grep -q "hisn-limcrash-$$.scope/session" "/proc/$SLEEPER_SANDBOX/cgroup" 2>/dev/null && { limcrash_ctrl=1; break; }
+            CANDIDATE=$(cat /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/hisn-limcrash-$$.scope/session/cgroup.procs 2>/dev/null | head -n 1)
+            [ -n "$CANDIDATE" ] && kill -0 "$CANDIDATE" 2>/dev/null && { limcrash_ctrl=1; SLEEPER_HOST="$CANDIDATE"; break; }
             sleep 1
           done
           systemctl --user is-active --quiet "hisn-limcrash-$$.scope" || limcrash_ctrl=0
@@ -4799,11 +4801,13 @@ for s in json.load(sys.stdin)["sessions"]:
           # Trigger stale cleanup via ls --prune (which calls
           # limits::cleanup_stale, confirmed in main.rs:519).
           for i in 1 2 3 4 5; do "$HISN" ls --prune >/dev/null 2>&1; sleep 0.5; done
-          # The workload must be dead (exact pid, not a pgrep on
-          # the session id) and the scope gone (polled, teardown
-          # is asynchronous).
-          if kill -0 "$SLEEPER_PID" 2>/dev/null; then
-            fail "LIM crash recovery leaves no scope" "workload still alive (pid $SLEEPER_PID)"
+          # The workload must be dead (exact pid recorded above,
+          # not a pgrep on the session id) and the scope gone
+          # (polled, teardown is asynchronous).
+          if [ -n "${SLEEPER_HOST:-}" ] && kill -0 "$SLEEPER_HOST" 2>/dev/null; then
+            fail "LIM crash recovery leaves no scope" "workload still alive (pid $SLEEPER_HOST)"
+          elif kill -0 "$SLEEPER_PID" 2>/dev/null; then
+            fail "LIM crash recovery leaves no scope" "exec client still alive (pid $SLEEPER_PID)"
           elif systemctl --user list-units "hisn-limcrash-$$.scope" --no-legend 2>/dev/null | grep -q scope; then
             fail "LIM crash recovery leaves no scope" "scope still present"
           else

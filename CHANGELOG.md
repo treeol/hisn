@@ -1095,7 +1095,13 @@ First release.
 - `hisn exec` verifies fail-closed, before running anything, that the root it
   entered is the sandbox root (DESIGN D25).
 
-[Unreleased]: https://github.com/treeol/hisn/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/treeol/hisn/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/treeol/hisn/compare/v0.6.7...v0.7.0
+[0.6.7]: https://github.com/treeol/hisn/compare/v0.6.5...v0.6.7
+[0.6.5]: https://github.com/treeol/hisn/compare/v0.6.4...v0.6.5
+[0.6.4]: https://github.com/treeol/hisn/compare/v0.6.3...v0.6.4
+[0.6.3]: https://github.com/treeol/hisn/compare/v0.6.2...v0.6.3
+[0.6.2]: https://github.com/treeol/hisn/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/treeol/hisn/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/treeol/hisn/releases/tag/v0.6.0
 [0.5.1]: https://github.com/treeol/hisn/releases/tag/v0.5.1

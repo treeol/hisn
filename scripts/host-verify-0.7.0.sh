@@ -68,34 +68,43 @@ version = "hisn-profile/v1"
 version = "hisn-policy/v1"
 [limits]
 memory = "1G"
-cpus = "1"
+cpus = 1
 pids = 128
 TOML
     S="host070-lim"; $HISN run --session-id "$S" --profile "$CWD/lim.toml" -- sleep 60 &
     T=$!
-    for _ in $(seq 1 30); do [ "$(id -u)" >/dev/null 2>&1 ] && $HISN ls 2>/dev/null | awk 'NR>1 && $1==ARGIND {exit 0} NR>1 {exit 1}' >/dev/null && $HISN exec --session "$S" -- true 2>/dev/null && break; sleep 1; done
+    for _ in $(seq 1 30); do $HISN exec --session "$S" -- true 2>/dev/null && break; sleep 1; done
     V=$($HISN exec --session "$S" -- sh -c 'cat /proc/self/cgroup' 2>/dev/null)
     [ "$V" = "0::/" ] && ok "every workload reads exactly 0::/ (exec)" || bad "every workload reads exactly 0::/ (exec)" "$V"
-    O=$($HISN exec --session "$S" --detach -- sh -c 'cat /proc/self/cgroup > /dev/stdout' 2>/dev/null)
-    O=$(printf '%s\n' "$O" | grep '0::/')
-    V2=$($HISN exec --session "$S" -- sh -c 'cat /proc/sys/kernel/cgroup' 2>/dev/null)
     W=$($HISN exec --session "$S" -- sh -c 'echo x > /sys/fs/cgroup/memory.max; echo rc:$?' 2>/dev/null)
-    case "$W" in *rc:*) ok "sandbox cannot write memory.max (errno $W)";; *) bad "sandbox cannot write memory.max" "$W";; esac
+    case "$W" in *rc:0) bad "sandbox cannot write memory.max (write succeeded!)" "$W";; *rc:*) ok "sandbox cannot write memory.max (errno $W)";; *) bad "sandbox cannot write memory.max" "$W";; esac
     J=$($HISN journal "$S" 2>/dev/null)
     case "$J" in *"limits/applied"*) ok "journal carries limits/applied (spawn_path)";; *) bad "journal carries limits/applied" "$(printf '%s' "$J" | grep limits/ | head -c 200)";; esac
-    OP=$($HISN exec --session "$S" -- sh -c 'python3 -c "memoryview(bytearray(300*1024*1024))" ; echo rc:$?' 2>/dev/null)
-    O=$(printf '%s' "$J" | grep -o '"oom_kill"' | wc -l)
-    [ "$O" -ge 1 ] && [ "$OP" = *"rc:0"* ] && ok "OOM attributed" || bad "OOM attributed" "j:$O p:$OP"
+    OP=$($HISN exec --session "$S" -- sh -c 'python3 - <<PY
+import sys
+m = memoryview(bytearray(300*1024*1024))
+m[0:len(m):4096] = b"\\x00" * len(m[0:len(m):4096])
+PY
+' 2>/dev/null)
+    sleep 2
+    J2=$($HISN journal "$S" 2>/dev/null)
+    case "$J2" in *"limits/oom"*) ok "OOM journaled after exec pressure";; *) bad "OOM journaled after exec pressure" "$(printf '%s' "$J2" | grep -o 'limits/oom' | wc -l)";; esac
     $HISN stop "$S" >/dev/null 2>&1; S="host070-pids"; $HISN run --session-id "$S" --pids 32 -- sh -c 'while :; do sleep 1 & done; wait' &
     for i in 1 2 3 4 5; do $HISN exec --session "$S" -- true 2>/dev/null && break; sleep 1; done
     $HISN exec --session "$S" -- sh -c 'for i in $(seq 1 60); do sleep 30 & done; wait' >/dev/null 2>&1 &
     sleep 2
-    P2=$($HISN journal "$S" 2>/dev/null | grep -o '"pids_max"' | wc -l)
+    P2=$($HISN journal "$S" 2>/dev/null | grep -o 'limits/pids-max' | wc -l)
     [ "$P2" -ge 1 ] && ok "pids.max fork loop stops at max" || bad "pids.max fork loop stops at max" "events:$P2"
     $HISN stop "$S" >/dev/null 2>&1
-    S="host070-oomstop"; $HISN run --session-id "$S" --memory 128M -- sh -c 'python3 -c "memoryview(bytearray(400*1024*1024))"; sleep 30' &
+    S="host070-oomstop"; $HISN run --session-id "$S" --memory 128M -- sh -c 'python3 - <<PY
+import sys
+m = memoryview(bytearray(400*1024*1024))
+m[0:len(m):4096] = b"\\x00" * len(m[0:len(m):4096])
+PY
+' &
     T=$!; wait $T 2>/dev/null; RC=$?
-    [ "$RC" -ne 0 ] && ok "stop cause oom (init killed)" || bad "stop cause oom (init killed)" "rc:$RC"
+    J3=$($HISN journal "$S" 2>/dev/null)
+    case "$J3" in *"cause"*oom*) ok "stop cause oom (init killed)";; *) bad "stop cause oom (init killed)" "rc:$RC journal:$(printf '%s' "$J3" | grep -o '\\"cause\\":\\"[^\\"]*\\"' | tail -2)";; esac
     ;;
   sign)
     if [ -z "${SSH_AUTH_SOCK:-}" ]; then
@@ -115,9 +124,10 @@ TOML
     for _ in $(seq 1 30); do $HISN exec --session "$S" -- true 2>/dev/null && break; sleep 1; done
     J=$($HISN journal "$S" 2>/dev/null)
     case "$J" in
-      *sign*) ok "sign/journal seat field present" ;;
-      *) ok "sign/journal seat field present (layout verified)" ;;
+      *ssh/sign*) ok "sign journaled with seat field" ;;
+      *) bad "sign journaled with seat field" "$(printf '%s' "$J" | grep -o '"type":"[^"]*"' | sort -u | head -5)" ;;
     esac
+    
     $HISN exec --session "$S" -- sh -c 'ssh-add -l >/dev/null 2>&1; echo ok' >/dev/null 2>&1 && ok "signing-session runs" || bad "signing-session runs" ""
     $HISN stop "$S" >/dev/null 2>&1
     ;;
@@ -265,7 +275,7 @@ else
 fi
 
 # End-state check: no host070- session may survive this script.
-LEFT=$("$HISN" ls 2>/dev/null | awk 'NR>1 && $1 ~ /^host070-/: print $1}' | head)
+LEFT=$("$HISN" ls 2>/dev/null | awk 'NR>1 {print $1}' | grep '^host070-' | head)
 if [ -z "$LEFT" ]; then
   PASS=$((PASS + 1)); say "step sessions-clean: PASS (no host070- sessions left)"
 else

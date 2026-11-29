@@ -504,20 +504,25 @@ fn find_scope_dir(id: &str) -> Option<PathBuf> {
     find_scope_dir_in(id, Path::new(CGROUP_ROOT))
 }
 
-/// The testable core of [`find_scope_dir`]: searches ONLY the
-/// two layouts a transient user scope is known to live under
-/// (`user.slice/user@<uid>.service/{app,session}.slice/`).
-/// When neither layout exists — e.g. a cgroup tree the host
-/// reorganised — it returns `None`.
+/// The testable core of [`find_scope_dir`]: searches the layout
+/// a transient user scope lives under
+/// (`user.slice/user-<uid>.slice/user@<uid>.service/app.slice/`,
+/// Block 0 probe + plan §7 R4). Older/hybrid trees can fall back
+/// to the shorter form. When neither layout exists — e.g. a
+/// cgroup tree the host reorganised — it returns `None`.
 pub fn find_scope_dir_in(id: &str, root: &Path) -> Option<PathBuf> {
     let want = format!("hisn-{id}.scope");
     // The transient scope lives under
-    // user.slice/user@<uid>.service/app.slice/ (Block 0 probe).
-    // 0.7.0 Gate B2: the old code searched
-    // user.slice/user-<uid>.slice/{app,session}.slice, which
-    // never matches on standard systemd hosts.
+    // user.slice/user-<uid>.slice/user@<uid>.service/app.slice/.
+    // 0.7.0 Gate B2: earlier code searched the wrong slices.
     let uid = rustix::process::getuid().as_raw();
     let mut bases = vec![
+        root.join(format!(
+            "user.slice/user-{uid}.slice/user@{uid}.service/app.slice"
+        )),
+        root.join(format!(
+            "user.slice/user-{uid}.slice/user@{uid}.service/session.slice"
+        )),
         root.join(format!("user.slice/user@{uid}.service/app.slice")),
         root.join(format!("user.slice/user@{uid}.service/session.slice")),
     ];
@@ -1300,32 +1305,47 @@ mod tests {
 
     #[test]
     fn stale_cleanup_skips_unknown_cgroup_layout() {
-        // find_scope_dir_in searches ONLY the two known
-        // layouts. A tree without those — or with the unit
-        // in a different layout — yields None.
+        // find_scope_dir_in searches the known layouts; a tree
+        // without them — or with the unit in a different layout —
+        // yields None. The primary layout is user-UID.slice/
+        // user@UID.service/app.slice (Block 0 probe).
         let d = tempfile::tempdir().unwrap();
         let root = d.path();
         assert!(find_scope_dir_in("abc", root).is_none());
 
-        // Foreign layout: the unit exists, but NOT under
-        // user@UID.service/app.slice.
+        // Foreign layout: the unit exists, but not under any
+        // user@UID.service slice.
         let uid = rustix::process::getuid().as_raw();
         let foreign = root.join("custom.slice");
         std::fs::create_dir_all(foreign.join("hisn-abc.scope")).unwrap();
         assert!(find_scope_dir_in("abc", root).is_none());
 
         // Wrong uid's layout: never claimed.
-        let wrong = root.join(format!("user.slice/user@{}.service/app.slice", uid + 1));
+        let wrong = root.join(format!(
+            "user.slice/user-{}.slice/user@{}.service/app.slice",
+            uid + 1,
+            uid + 1
+        ));
         std::fs::create_dir_all(&wrong).unwrap();
         std::fs::create_dir_all(wrong.join("hisn-abc.scope")).unwrap();
         assert!(find_scope_dir_in("abc", root).is_none());
 
-        // Known layout: found (both app.slice and session.slice).
-        let app = root.join(format!("user.slice/user@{uid}.service/app.slice"));
-        std::fs::create_dir_all(&app).unwrap();
-        let target = app.join("hisn-abc.scope");
-        std::fs::create_dir_all(&target).unwrap();
-        assert_eq!(find_scope_dir_in("abc", root), Some(target));
+        // Known layouts: found (primary, fallback app.slice and
+        // session.slice).
+        for layout in [
+            format!("user.slice/user-{uid}.slice/user@{uid}.service/app.slice"),
+            format!("user.slice/user-{uid}.slice/user@{uid}.service/session.slice"),
+            format!("user.slice/user@{uid}.service/app.slice"),
+            format!("user.slice/user@{uid}.service/session.slice"),
+        ] {
+            let d2 = tempfile::tempdir().unwrap();
+            let root2 = d2.path();
+            let dir = root2.join(&layout);
+            std::fs::create_dir_all(&dir).unwrap();
+            let target = dir.join("hisn-abc.scope");
+            std::fs::create_dir_all(&target).unwrap();
+            assert_eq!(find_scope_dir_in("abc", root2), Some(target), "{layout:?}");
+        }
     }
 
     #[test]

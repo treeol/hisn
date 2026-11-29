@@ -4666,6 +4666,17 @@ for s in json.load(sys.stdin)["sessions"]:
         *"E_LIMITS_UNAVAILABLE"*125*) pass "LIM fail-closed without systemd-run: exit 125 E_LIMITS_UNAVAILABLE" ;;
         *) fail "LIM fail-closed without systemd-run" "rc=$LIM_FC_RC out=[$(printf '%s' "$LIM_FC_OUT" | head -c 200)]" ;;
       esac
+      # A failed startup must leave no session directory behind.
+      case "$("$HISN" ls --json 2>/dev/null | python3 -c '
+import json, sys
+for s in json.load(sys.stdin)["sessions"]:
+    if s["id"] == sys.argv[1]:
+        print("present")
+        sys.exit(0)
+' "limfc-$$")" in
+        present) fail "LIM fail-closed leaves no session directory" "limfc-$$ present after failed start" ;;
+        *) pass "LIM fail-closed leaves no session directory" ;;
+      esac
       # Stop: no hisn scope is left behind. The scope only ends
       # when its cgroup empties (teardown is asynchronous), so
       # poll for up to 10 s rather than a fixed 1 s sleep.

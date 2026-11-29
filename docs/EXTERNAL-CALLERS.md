@@ -296,8 +296,6 @@ $USER`); if linger is off, hisn prints a warning (not a failure) to
 `run --detach --json` stdout. Foreground limits sessions are unaffected
 (the user manager's lifetime only matters to detached units). A session
 with no limits runs exactly as in 0.6.7.
-  `warnings` is reserved (`[]` today). Text output without `--json` is
-  byte-identical to earlier releases.
 
 ## Caller-provided ssh-agent socket (0.6.7)
 
@@ -354,8 +352,9 @@ OOM kills in the supervisor's cgroup since start; absent when unreadable, and
 only meaningful with one cgroup per session). A supervisor killed with SIGKILL
 or a host that loses power writes no record; the session then shows as
 `crashed` in `ls --json`. A limits session also carries `limits/applied`
-(spec, journal id, spawn path, `cgroup2 mounted`), `limits/oom` (per-reason
-counters, attribution), and `limits/pids-max` records when the watchers fire.
+(memory/swap/cpu/pids bytes, scope unit, placement path) and, when the
+watchers fire, `limits/oom` (`count` total, `exec_id`, `attributed`) and
+`limits/pids-max` records.
 
 ## Open mode
 

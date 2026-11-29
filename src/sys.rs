@@ -842,9 +842,10 @@ pub unsafe fn clone_ns(flags: c_int) -> io::Result<libc::pid_t> {
 /// writable by the caller), which hisn's own supervisor scope
 /// guarantees.
 ///
-/// The caller decides the fallback: on `ENOSYS`/`EINVAL`/`EPERM`
-/// only, [`clone3_fallback_allowed`] may be used; any other
-/// errno is a hard failure (fail closed, like a `fork` failure).
+/// The caller decides the fallback: on `ENOSYS`/`EINVAL` only,
+/// [`clone3_fallback_allowed`] may be used (old kernels without
+/// clone3 cgroup placement); `EPERM` and every other errno is a
+/// hard failure (fail closed, like a `fork` failure).
 ///
 /// # Safety
 /// Like `fork`: the caller must be single-threaded, and the child

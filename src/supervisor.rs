@@ -5402,8 +5402,12 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
     // they are joined before `run_session` returns.
     let watcher_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let last_oom_kill: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(oom_baseline));
-    let oom_seen_since: Arc<std::sync::atomic::AtomicBool> =
-        Arc::new(std::sync::atomic::AtomicBool::new(false));
+    /// (total, when) of the last watcher-observed oom_kill increase.
+    /// The stop-cause rule uses this to decide whether the most
+    /// recent kill explains the death (plan §4: rule on the re-read
+    /// against the last observed count, not "since start").
+    let oom_last_increase: Arc<Mutex<Option<(u64, std::time::Instant)>>> =
+        Arc::new(Mutex::new(None));
     let watchers: Vec<thread::JoinHandle<()>> = if let Some(cg) = &session_cgroup_fd {
         let has_main = !args.command.is_empty();
         let memory_watcher = limits.memory_bytes.is_some() || limits.swap_bytes.is_some();
@@ -5413,7 +5417,7 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
             let shared_for_oom = std::sync::Arc::clone(&shared);
             let stop_oom = std::sync::Arc::clone(&watcher_stop);
             let last_oom_clone = std::sync::Arc::clone(&last_oom_kill);
-            let seen_clone = std::sync::Arc::clone(&oom_seen_since);
+            let increase_clone = std::sync::Arc::clone(&oom_last_increase);
             let journal_oom = shared.journal.plain_clone();
             let cg_oom = cg
                 .try_clone()
@@ -5430,12 +5434,14 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
                 let mut prev: Option<u64> = *last_oom_clone.lock().expect("last_oom");
                 // The emit step, extracted so the loop and the final
                 // read share it: every positive delta gets one record.
-                let emit = |d: u64, prev: &mut Option<u64>, cur: Option<u64>| {
+                let emit = |cur: Option<u64>, prev: &mut Option<u64>| {
+                    let total = cur.unwrap_or(0);
                     let live = shared_for_oom.live_workload_trees(has_main);
                     let exec_id = crate::limits::attribute_oom(&live);
                     let attributed = exec_id.is_some();
-                    journal_oom.limits_oom(d, memory_max, exec_id.as_deref(), attributed);
-                    seen_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                    journal_oom.limits_oom(total, memory_max, exec_id.as_deref(), attributed);
+                    *increase_clone.lock().expect("oom increase") =
+                        Some((total, std::time::Instant::now()));
                     *last_oom_clone.lock().expect("last_oom") = cur;
                     *prev = cur;
                 };
@@ -5450,9 +5456,11 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
                         prev = cur;
                     }
                     if d.is_some_and(|d| d > 0) {
-                        // 4 attribution via the single tested pure
-                        // function (Gate B3: no divergent inline copy).
-                        emit(d.unwrap_or(0), &mut prev, cur);
+                        // §4 attribution via the single tested pure
+                        // function (Gate B3: no divergent inline copy);
+                        // `count` is the cumulative total read from
+                        // the counter, not the per-tick delta.
+                        emit(cur, &mut prev);
                     }
                 }
                 // Final read: a kill that landed between the last
@@ -5460,8 +5468,8 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
                 // session within one 100 ms tick) must still get its
                 // `limits/oom` record (Gate: sub-100 ms OOM).
                 let cur = crate::limits::read_oom_kill_fd(&cg_oom);
-                if let Some(d) = crate::limits::counter_delta(prev, cur).filter(|&d| d > 0) {
-                    emit(d, &mut prev, cur);
+                if crate::limits::counter_delta(prev, cur).is_some_and(|d| d > 0) {
+                    emit(cur, &mut prev);
                 }
             }));
         }
@@ -5598,11 +5606,21 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
             crate::limits::read_oom_kill_fd(cg),
         )
         .is_some_and(|d| d > 0);
-        let oom_seen =
-            oom_seen_since.load(std::sync::atomic::Ordering::SeqCst) || re_read_increased;
+        // Gate F: the re-read delta alone misses the case where
+        // the watcher ticked between init's death and its reap
+        // (delta zero, but the kill is inside the journaled
+        // record). So also count an increase the watcher journaled
+        // recently — within 1 s of the stop decision, because
+        // stops that explain a SIGKILL/137 follow a reap within
+        // milliseconds. An increase hours ago (unrelated exec OOM)
+        // must not flip the cause: the old sticky flag did.
+        let recent_increase = oom_last_increase
+            .lock()
+            .expect("oom increase")
+            .is_some_and(|(_, at)| at.elapsed() <= std::time::Duration::from_secs(1));
         oom_cause(
             relay.detail,
-            oom_seen,
+            re_read_increased || recent_increase,
             stop_requested,
             idle_expired_after.is_some(),
             !relay.signals.is_empty(),

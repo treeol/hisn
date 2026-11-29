@@ -848,8 +848,10 @@ pub struct ExecContext {
     /// and held across the helper fork. `Some` iff the session
     /// requested limits. Execs are spawned *into* this cgroup via
     /// `clone3(CLONE_INTO_CGROUP)` (born there — no race window);
-    /// registration requires the caller's delegated domain, whose
-    /// absence (`EPERM`) drops to self-move too (plan §3).
+    /// `clone3_fallback_allowed` fails closed on every errno
+    /// except `ENOSYS`/`EINVAL` (EPERM ⇒ the placement path
+    /// fails, the session was never handed a writable view;
+    /// self-move is for old kernels only).
     /// `None` ⇒ plain `fork()`, byte-identical to 0.6.7.
     pub cgroup_session: Option<OwnedFd>,
 }

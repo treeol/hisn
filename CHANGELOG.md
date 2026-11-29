@@ -31,6 +31,12 @@ zombies count as dead. `hisn capabilities --json` appends
 GPU passthrough is not in this release. The control wire is unchanged
 (`PROTOCOL_REVISION` 4, `tests/leak/compat_063.sh` passes).
 
+Known limitations (see docs/releases/v0.7.0.md): the limited-start
+handshake deadline is a fixed 30 s and can kill slow service
+starts; `systemctl` calls in scope cleanup are unbounded; the
+`--ready-fd` EOF leak is unchanged from 0.6.7. The first two are
+planned for 0.7.1.
+
 ## [0.6.7] - 2026-11-26
 
 0.6.6 was not released; 0.6.7 follows 0.6.5.

@@ -4393,7 +4393,14 @@ else
   grep -qw pids /sys/fs/cgroup/cgroup.controllers 2>/dev/null || lim_need=1
   grep -qw cpu /sys/fs/cgroup/cgroup.controllers 2>/dev/null || lim_need=1
   if [ "$lim_need" != 0 ]; then
-    skip "LIM session limits" "cgroup v2 controllers not delegated on this host"
+    # The MANIFEST guard requires every `LIM: …` entry to produce
+    # a line; one aggregate skip would fail it on hosts without
+    # systemd/cgroup v2. Emit the skip under each entry's id so
+    # every entry is satisfied with the named reason (R1).
+    while IFS= read -r lim_entry; do
+      case "$lim_entry" in \#*|"") continue ;; esac
+      skip "$lim_entry" "cgroup v2 controllers not delegated on this host"
+    done < "$HERE/MANIFEST"
     rm -rf "$LIM_CWD"
   else
     "$HISN" run --policy "$LIM_POL" --session-id "lim-$$" --memory 256M --cpus 0.5 --pids 64 --detach \

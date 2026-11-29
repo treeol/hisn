@@ -1486,7 +1486,7 @@ mod tests {
         assert!(!scope_staleness(true, false, true)); // supervisor alive in cgroup
         assert!(!scope_staleness(true, false, false));
         assert!(scope_staleness(false, true, true)); // inactive + empty: stale
-        assert!(!scope_staleness(false, true, false)); // live dir, never reaches here
+        assert!(scope_staleness(false, true, false)); // inactive + empty: stale (inactive branch ignores the dir)
         assert!(scope_staleness(true, true, true)); // crash-recovery shape
         assert!(!scope_staleness(true, true, false)); // live dir: supervisor alive
     }

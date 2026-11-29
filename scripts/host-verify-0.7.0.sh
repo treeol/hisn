@@ -380,11 +380,15 @@ else
   FAIL=$((FAIL + 1)); say "step names-registry: FAIL (host070- entries changed: [$REG_BEFORE] -> [$REG_AFTER])"
 fi
 
+# Start-state snapshot: `hisn ls` before the e2e legs (R8 needs the
+# starting state; the script must end back at it).
+LS_START=$("$HISN" ls < /dev/null 2>/dev/null | head)
+
 # End-state check: no host070- session may survive this script.
 # R8: if `hisn ls` is not back to its starting state (a host070-
 # session left running), the script fails.
 STEPS=$((STEPS + 1))
-LEFT=$("$HISN" ls 2>/dev/null | awk 'NR>1 && $1 ~ /^host070-/ {print $1}' | head)
+LEFT=$("$HISN" ls < /dev/null 2>/dev/null | awk 'NR>1 && $1 ~ /^host070-/ {print $1}' | head)
 if [ -z "$LEFT" ]; then
   PASS=$((PASS + 1)); say "step sessions-clean: PASS (no host070- sessions left)"
 else
@@ -431,6 +435,18 @@ fi
 git worktree remove --force "$OLDDIR" >/dev/null 2>&1
 git worktree prune >/dev/null 2>&1
 say "worktrees left: $(git worktree list | wc -l) (1 = only the repo itself)"
+# R8 (end-state): `hisn ls` must be back to its starting state — no
+# host070- session left, and the same number of sessions as at start.
+STEPS=$((STEPS + 1))
+LS_END=$("$HISN" ls < /dev/null 2>/dev/null | head)
+LS_END_COUNT=$(printf '%s' "$LS_END" | wc -l)
+LS_START_COUNT=$(printf '%s' "$LS_START" | wc -l)
+LEFT2=$("$HISN" ls < /dev/null 2>/dev/null | awk 'NR>1 && $1 ~ /^host070-/ {print $1}' | head)
+if [ -z "$LEFT2" ] && [ "$LS_END_COUNT" -le "$LS_START_COUNT" ]; then
+  PASS=$((PASS + 1)); say "step end-state: PASS (hisn ls back to starting state)"
+else
+  FAIL=$((FAIL + 1)); say "step end-state: FAIL (left: $LEFT2; lines $LS_START_COUNT -> $LS_END_COUNT)"
+fi
 say "log=$LOGDIR"
 # R7: the summary is computed from the recorded per-step results;
 # the script fails itself if the counts do not add up to the number

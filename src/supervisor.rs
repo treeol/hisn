@@ -4797,6 +4797,10 @@ fn run_supervisor_inner(
     let idle_timeout_s = policy.idle_timeout_s;
     let sdir = tmp.publish(&root)?;
     let _ = sessionmeta::set_state(&sdir.path, sessionmeta::State::Running);
+    // Bind the control socket NOW, before run_session's heavy
+    // phases (namespaces, helpers): the dir is already visible to
+    // `ls`, so a fresh client must be able to connect immediately.
+    let listener = bind_socket(&sdir.socket_path())?;
     let result = run_session(SessionStart {
         args: &args,
         policy,
@@ -4818,6 +4822,7 @@ fn run_supervisor_inner(
         declared_env: &declared_env,
         ready_fd,
         limits: prep.limits,
+        listener,
     });
     // 0.4.0 step 5 / O3: keep the dir as stopped if the session was stopped
     // (hisn stop or idle expiry). Otherwise remove it (normal exit).
@@ -4963,6 +4968,13 @@ struct SessionStart<'a> {
     /// 0.7.0: effective session limits (plan §5). `Limits::none()`
     /// when nothing was requested — then no cgroup work happens.
     limits: crate::limits::Limits,
+    /// The control listener, bound as soon as the session dir is
+    /// published (before namespaces/helpers are set up): `ls`
+    /// lists the session the moment the dir appears, and a client
+    /// that polls `ls` then connects immediately must not race
+    /// `bind` later in startup. `connect()` succeeds once bound
+    /// (backlog holds it until `serve` starts).
+    listener: std::os::unix::net::UnixListener,
 }
 
 /// Early-exit cleanup for a started session (0.4.3): on drop, kills the
@@ -5053,6 +5065,7 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
         declared_env,
         ready_fd,
         limits,
+        listener,
     } = start;
     let session_started = std::time::Instant::now();
     // Phase: prepare.
@@ -5261,6 +5274,7 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
         ssh,
         ssh_upstream: prepared.ssh_upstream,
         session_id,
+        listener: Some(listener),
     })?;
     let shared = control.shared;
     // Session start is journaled once, by the standalone journal above (the
@@ -6172,6 +6186,8 @@ struct SessionControlArgs<'a> {
     /// 0.6.7: resolved upstream from prepare (never re-read from the env).
     ssh_upstream: Option<String>,
     session_id: &'a str,
+    /// The listener, bound at publish time (see `SessionStart`).
+    listener: Option<UnixListener>,
 }
 
 struct SessionControl {
@@ -6187,7 +6203,10 @@ struct SessionControl {
 fn start_control(a: &mut SessionControlArgs<'_>) -> Result<SessionControl> {
     let ssh_agent_expose = "/run/ssh-agent.sock";
     let mut ssh_proxy_listener = a.ssh_proxy_listener.take();
-    let listener = bind_socket(&a.sdir.socket_path())?;
+    let listener = match a.listener.take() {
+        Some(l) => l,
+        None => bind_socket(&a.sdir.socket_path())?,
+    };
     let shared = Arc::new(Shared {
         uid: a.uid,
         init_pid: a.pid,
@@ -7259,6 +7278,30 @@ mod tests {
             .is_err()
         );
         assert!(super::check_netns_differs(&None).is_err());
+    }
+
+    #[test]
+    fn bound_socket_accepts_connects_before_serve_starts() {
+        // The publish-before-bind fix: the moment a session dir
+        // is visible (via `ls`), a client must be able to
+        // connect. `UnixListener::bind` alone is enough — the
+        // backlog holds the connection until `serve` spawns.
+        let dir = std::env::temp_dir().join(format!(
+            "hisn-bind-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("control.sock");
+        let _listener = super::bind_socket(&path).unwrap();
+        let stream = std::os::unix::net::UnixStream::connect(&path)
+            .expect("connect to a bound-but-unserved socket succeeds");
+        drop(stream);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let _ = path;
     }
 
     #[test]

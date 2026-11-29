@@ -566,7 +566,7 @@ pub fn spawn_accept_loop(
                                 );
                                 let dead: RoleResolver = Arc::new(|| None);
                                 (Attribution::unattributed(), None, Some(dead))
-                            } else if !matches!(peer_pidfd, Some(_)) {
+                            } else if peer_pidfd.is_none() {
                                 // Degraded only (Failed returned above).
                                 let (at, ro) = f(peer_pid, None);
                                 let ff = Arc::clone(f);

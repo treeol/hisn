@@ -68,7 +68,7 @@ memory = "1G"
 cpus = "1"
 pids = 128
 TOML
-    S="host070-lim"; $HISN run --session "$S" --profile "$CWD/lim.toml" -- sleep 60 &
+    S="host070-lim"; $HISN run --session-id "$S" --profile "$CWD/lim.toml" -- sleep 60 &
     T=$!
     for _ in $(seq 1 30); do [ "$(id -u)" >/dev/null 2>&1 ] && $HISN ls 2>/dev/null | awk 'NR>1 && $1==ARGIND {exit 0} NR>1 {exit 1}' >/dev/null && $HISN exec "$S" -- true 2>/dev/null && break; sleep 1; done
     V=$($HISN exec "$S" -- sh -c 'cat /proc/self/cgroup' 2>/dev/null)
@@ -83,14 +83,14 @@ TOML
     OP=$($HISN exec "$S" -- sh -c 'python3 -c "memoryview(bytearray(300*1024*1024))" ; echo rc:$?' 2>/dev/null)
     O=$(printf '%s' "$J" | grep -o '"oom_kill"' | wc -l)
     [ "$O" -ge 1 ] && [ "$OP" = *"rc:0"* ] && ok "OOM attributed" || bad "OOM attributed" "j:$O p:$OP"
-    $HISN stop "$S" >/dev/null 2>&1; S="host070-pids"; $HISN run --session "$S" --limits-pids 32 -- sh -c 'while :; do sleep 1 & done; wait' &
+    $HISN stop "$S" >/dev/null 2>&1; S="host070-pids"; $HISN run --session-id "$S" --pids 32 -- sh -c 'while :; do sleep 1 & done; wait' &
     for i in 1 2 3 4 5; do $HISN exec "$S" -- true 2>/dev/null && break; sleep 1; done
     $HISN exec "$S" -- sh -c 'for i in $(seq 1 60); do sleep 30 & done; wait' >/dev/null 2>&1 &
     sleep 2
     P2=$($HISN journal "$S" 2>/dev/null | grep -o '"pids_max"' | wc -l)
     [ "$P2" -ge 1 ] && ok "pids.max fork loop stops at max" || bad "pids.max fork loop stops at max" "events:$P2"
     $HISN stop "$S" >/dev/null 2>&1
-    S="host070-oomstop"; $HISN run --session "$S" --limits-memory 128M -- sh -c 'python3 -c "memoryview(bytearray(400*1024*1024))"; sleep 30' &
+    S="host070-oomstop"; $HISN run --session-id "$S" --memory 128M -- sh -c 'python3 -c "memoryview(bytearray(400*1024*1024))"; sleep 30' &
     T=$!; wait $T 2>/dev/null; RC=$?
     [ "$RC" -ne 0 ] && ok "stop cause oom (init killed)" || bad "stop cause oom (init killed)" "rc:$RC"
     ;;
@@ -99,7 +99,7 @@ TOML
 [ssh]
 agent = true
 TOML
-    S="host070-sign"; $HISN run --session "$S" --profile "$CWD/sign.toml" -- sleep 60 &
+    S="host070-sign"; $HISN run --session-id "$S" --profile "$CWD/sign.toml" -- sleep 60 &
     T=$!
     for _ in $(seq 1 30); do $HISN exec "$S" -- true 2>/dev/null && break; sleep 1; done
     J=$($HISN journal "$S" 2>/dev/null)
@@ -111,7 +111,7 @@ TOML
     $HISN stop "$S" >/dev/null 2>&1
     ;;
   e2e067)
-    S="host070-basic"; $HISN run --session "$S" -- sleep 30 &
+    S="host070-basic"; $HISN run --session-id "$S" -- sleep 30 &
     T=$!
     for _ in $(seq 1 30); do $HISN exec "$S" -- true 2>/dev/null && break; sleep 1; done
     [ "$($HISN exec "$S" -- echo smoke 2>/dev/null)" = "smoke" ] && ok "basic run/exec/stop (0.6.7 legs still green)" || bad "basic run/exec/stop" ""

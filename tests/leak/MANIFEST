@@ -235,3 +235,5 @@ LIM: OOM attributed
 LIM: OOM unattributed
 LIM: pids.max fork loop stops at max
 LIM: stop cause oom
+LIM: crash recovery leaves no scope
+LIM: crash recovery allows id reuse

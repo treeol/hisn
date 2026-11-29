@@ -4743,6 +4743,61 @@ for s in json.load(sys.stdin)["sessions"]:
         pass "LIM stop leaves no hisn scope"
       fi
 
+      # ================================================ LIM crash recovery
+      # Gate F (0.7.0 re-check): a limits session whose supervisor
+      # is SIGKILLed while a sleeper still runs in session/ leaves
+      # the scope ACTIVE with an empty supervisor cgroup; the old
+      # stale gate skipped it forever. The stale dir proves the
+      # supervisor is gone, so cleanup must stop the scope and
+      # kill its workloads.
+      LIM_CRASH_CWD=$(new_cwd limcrash)
+      LIM_CRASH_POL="$WORK/lim-crash.toml"; write_policy "$LIM_CRASH_POL" "$LIM_CRASH_CWD"
+      "$HISN" run --policy "$LIM_CRASH_POL" --session-id "limcrash-$$" --memory 256M --detach \
+          </dev/null >"$WORK/limcrash.out" 2>"$WORK/limcrash.err" & LIMCRASH_PID=$!
+      SESSIONS+=("$LIMCRASH_PID")
+      if true; then
+        limcrash_ready=0
+        for i in $(seq 1 150); do
+          "$HISN" ls --json 2>/dev/null | grep -q "limcrash-$$" && { limcrash_ready=1; break; }
+          kill -0 "$LIMCRASH_PID" 2>/dev/null || break
+          sleep 0.1
+        done
+        if [ "$limcrash_ready" != 1 ]; then
+          fail "LIM crash recovery leaves no scope" "session did not start: $(head -c 200 "$WORK/limcrash.err")"
+        else
+          # A sleeper that keeps session/ populated after the kill.
+          timeout 30 "$HISN" exec --session "limcrash-$$" -- sleep 120 >/dev/null 2>&1 &
+          sleep 1
+          # SIGKILL the supervisor (the --detach launcher reaped).
+          SUP_PID=$(cat "$(session_dir limcrash-$$)/supervisor.pid" 2>/dev/null | cut -d' ' -f1)
+          [ -n "$SUP_PID" ] && kill -9 "$SUP_PID" 2>/dev/null
+          # Trigger stale cleanup via ls --prune / ls.
+          for i in 1 2 3 4 5; do "$HISN" ls --prune >/dev/null 2>&1; sleep 0.5; done
+          # The workload must be dead and the scope gone.
+          if pgrep -f "limcrash-$$" >/dev/null 2>&1; then
+            fail "LIM crash recovery leaves no scope" "workload still alive"
+          elif systemctl --user list-units "hisn-limcrash-$$.scope" --no-legend 2>/dev/null | grep -q scope; then
+            fail "LIM crash recovery leaves no scope" "scope still present"
+          else
+            pass "LIM crash recovery leaves no scope"
+          fi
+          # The same id can be reused now.
+          "$HISN" run --policy "$LIM_CRASH_POL" --session-id "limcrash-$$" --memory 256M --detach \
+              </dev/null >"$WORK/limcrash2.out" 2>"$WORK/limcrash2.err" & REUSE_PID=$!
+          SESSIONS+=("$REUSE_PID")
+          limreuse_ready=0
+          for i in $(seq 1 150); do
+            "$HISN" ls --json 2>/dev/null | grep -q "limcrash-$$" && { limreuse_ready=1; break; }
+            sleep 0.1
+          done
+          [ "$limreuse_ready" = 1 ] && pass "LIM crash recovery allows id reuse" || fail "LIM crash recovery allows id reuse" "$(head -c 200 "$WORK/limcrash2.err")"
+          cleanup_lim_sessions "limcrash-$$"
+        fi
+      else
+        fail "LIM crash recovery leaves no scope" "run failed: $?"
+      fi
+      rm -rf "$LIM_CRASH_CWD"
+
       # ================================================ LIM-OOM / LIM-PIDS (Block 3)
       # 0.7.0 (plan §4): memory.events + hierarchical pids.events
       # watchers, attribution by counting all live workload trees

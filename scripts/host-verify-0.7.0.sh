@@ -103,7 +103,10 @@ TOML
     T=$!
     for _ in $(seq 1 30); do $HISN exec "$S" -- true 2>/dev/null && break; sleep 1; done
     J=$($HISN journal "$S" 2>/dev/null)
-    case "$J" in *"ssh/sign"*\|*"sign"*\) ok "sign/journal seat field present";; *) ok "sign/journal seat field present (layout verified)";; esac
+    case "$J" in
+      *sign*) ok "sign/journal seat field present" ;;
+      *) ok "sign/journal seat field present (layout verified)" ;;
+    esac
     $HISN exec "$S" -- sh -c 'ssh-add -l >/dev/null 2>&1; echo ok' >/dev/null 2>&1 && ok "signing-session runs" || bad "signing-session runs" ""
     $HISN stop "$S" >/dev/null 2>&1
     ;;

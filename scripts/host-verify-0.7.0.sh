@@ -151,14 +151,15 @@ PY
       echo "E2E: pass=$P fail=$F skip=1"
       exit 0
     fi
-    cat > "$CWD/sign.toml" <<'TOML'
+    mkdir -p "$W/profile"
+    cat > "$W/profile/sign.toml" <<'TOML'
 version = "hisn-profile/v1"
 [policy]
 version = "hisn-policy/v1"
 [ssh]
 agent = true
 TOML
-    S="host070-sign"; $HISN run --session-id "$S" --profile "$CWD/sign.toml" -- sleep 60 &
+    S="host070-sign"; $HISN run --session-id "$S" --profile "$W/profile/sign.toml" -- sleep 60 &
     T=$!
     for _ in $(seq 1 30); do $HISN exec --session "$S" -- true 2>/dev/null && break; sleep 1; done
     KEYS=$($HISN exec --session "$S" -- ssh-add -L 2>/dev/null | wc -l)

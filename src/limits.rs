@@ -353,17 +353,6 @@ pub fn parse_hisn_units(output: &str) -> Vec<(String, String)> {
 ///
 /// Best-effort: all errors are logged, never fatal. Called from
 /// the same sites as stale session-dir cleanup (F9).
-pub fn cleanup_stale(roots: &[PathBuf], uid: u32) {
-    let Some(systemctl) = find_systemd_tool("systemctl") else {
-        return;
-    };
-    let _ = std::process::Command::new(&systemctl)
-        .args(["--user", "stop", unit])
-        .output();
-    let _ = std::process::Command::new(&systemctl)
-        .args(["--user", "reset-failed", unit])
-        .output();
-}
 
 /// Stop a scope whose start failed (launcher handshake timeout
 /// or error): the transient scope dies when its cgroup empties,

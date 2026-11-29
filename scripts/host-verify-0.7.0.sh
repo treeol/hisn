@@ -63,7 +63,9 @@ __limits | __sign | __e2e067)
     fi
     rm -f "$CWD/lim.toml"
     cat > "$CWD/lim.toml" <<'TOML'
-version = 1
+version = "hisn-profile/v1"
+[policy]
+version = "hisn-policy/v1"
 [limits]
 memory = "1G"
 cpus = "1"
@@ -96,8 +98,15 @@ TOML
     [ "$RC" -ne 0 ] && ok "stop cause oom (init killed)" || bad "stop cause oom (init killed)" "rc:$RC"
     ;;
   sign)
+    if [ -z "${SSH_AUTH_SOCK:-}" ]; then
+      echo "INFO  ssh-agent unavailable on this host (SSH_AUTH_SOCK unset); sign leg skips"
+      echo "E2E: pass=$P fail=$F skip=1"
+      exit 0
+    fi
     cat > "$CWD/sign.toml" <<'TOML'
-version = 1
+version = "hisn-profile/v1"
+[policy]
+version = "hisn-policy/v1"
 [ssh]
 agent = true
 TOML

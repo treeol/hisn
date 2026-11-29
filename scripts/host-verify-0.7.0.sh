@@ -63,6 +63,7 @@ __limits | __sign | __e2e067)
     fi
     rm -f "$CWD/lim.toml"
     cat > "$CWD/lim.toml" <<'TOML'
+version = 1
 [limits]
 memory = "1G"
 cpus = "1"
@@ -96,6 +97,7 @@ TOML
     ;;
   sign)
     cat > "$CWD/sign.toml" <<'TOML'
+version = 1
 [ssh]
 agent = true
 TOML

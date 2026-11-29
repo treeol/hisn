@@ -4034,14 +4034,13 @@ fn run_limits_scoped(
     // SAFETY: signal our own child.
     unsafe {
         libc::kill(child, libc::SIGKILL);
+        // Blocking reap: the child was SIGKILLed above, so it
+        // dies; waitpid reaps it rather than leaving a zombie.
+        // (The WNOHANG call that used to follow could not reap a
+        // child that needed a scheduler tick to die.)
+        let mut st: libc::c_int = 0;
+        libc::waitpid(child, &mut st, 0);
     }
-    // Reap the child so we do not leave a zombie (bounded), then
-    // drain systemd-run's stderr spool (bounded, first line) so
-    // the error detail is part of E_LIMITS_UNAVAILABLE (plan §3).
-    let mut st = 0;
-    // SAFETY: waitpid on our own child, non-blocking; the child
-    // was SIGKILLed above, so it is reaped on the next tick.
-    unsafe { libc::waitpid(child, &mut st, libc::WNOHANG) };
     let _detail = drain_first_line(&err_read);
     drop(err_read);
     if first.starts_with("error") {

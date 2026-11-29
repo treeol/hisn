@@ -5067,8 +5067,12 @@ if [ -f "$MANIFEST" ]; then
         # the emitted id. Match by id + space + text where the id
         # is whatever precedes the colon, OR by the full line when
         # the id contains a colon (the line starts with "<id> ").
-        printf '%s\n' "$OUTPUT_LOG" | grep -qF -- "$id " ||
-          printf '%s\n' "$OUTPUT_LOG" | grep -F -- "$want_id " | grep -qF -- "$want_txt" ||
+        # The verdict word differs in width (PASS=4, SKIP=4, FAIL=4,
+        # WEAK=4), so "SKIP  LIM: …" carries two spaces after SKIP;
+        # normalize them out before matching.
+        NORM_LOG=$(printf '%s\n' "$OUTPUT_LOG" | sed 's/^\(PASS\|FAIL\|SKIP\|WEAK\)  /\1 /')
+        printf '%s\n' "$NORM_LOG" | grep -qF -- "$id " ||
+          printf '%s\n' "$NORM_LOG" | grep -F -- "$want_id " | grep -qF -- "$want_txt" ||
           { fail "manifest $id" "no $want_id line containing [$want_txt] (check silently dropped?)"; }
         ;;
       *)

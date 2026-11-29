@@ -810,7 +810,7 @@ pub struct NsFds {
     /// `/proc/self/cgroup` reads exactly `0::/` like init's
     /// (plan §7 R4 correction). This fd is opened but never
     /// `setns`'d into (the setns attempt fails EPERM — see
-    /// `child_c`, verified on .213); it exists only so the value
+    /// `child_c`, verified on the CI host); it exists only so the value
     /// is present for future maintainers who would try again, and
     /// `child_c` deliberately does NOT gate on it, so a mismatch
     /// between the two fields cannot change behaviour (Gate S2
@@ -1117,7 +1117,7 @@ fn child_c(ctx: &ExecContext, spec: &ExecSpec, fds: Vec<OwnedFd>, self_move: boo
     // supervisor opens /proc/<init>/ns/cgroup into
     // `NsFds::cgroup` (before GO, while init is dumpable), but
     // setns(CLONE_NEWCGROUP) into it fails EPERM even after the
-    // userns join — verified empirically on .213 (leak step2 log:
+    // userns join — verified empirically on the CI host (leak step2 log:
     // every limited exec died "setns(cgroup): Operation not
     // permitted"). Root cause (deduced from the kernel's
     // cgroupns_install): the fd was opened before init's own

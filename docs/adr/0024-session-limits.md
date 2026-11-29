@@ -25,11 +25,13 @@ Key properties:
   runs exactly as in 0.6.7: no scope, no cgroup namespace, no new
   journal records.
 - **Execs see the session's cgroup view.** When limits are active,
-  execs, detached execs and in-sandbox services join init's cgroup
-  namespace (`CLONE_NEWCGROUP` unshared in `child_c`) and are placed
-  in `session/` (clone3 primary, self-move fallback), so
-  `/proc/self/cgroup` reads exactly `0::/` inside the sandbox —
-  the same view init sees. Nothing inside the sandbox can write
+  every workload (execs, detached execs, in-sandbox services, and
+  the main command alike) enters a private cgroup namespace
+  (`CLONE_NEWCGROUP` unshared in `child_c` — we cannot `setns`
+  into init's namespace; the fork userns returns EPERM) rooted at
+  `session/`, and is placed in `session/` (clone3 primary,
+  self-move fallback), so `/proc/self/cgroup` reads exactly
+  `0::/` inside the sandbox. Nothing inside the sandbox can write
   `memory.max` or `cgroup.procs` of `session/`, `supervisor/`, or
   the scope.
 - **Watchers.** The supervisor watches `memory.events` (OOM kills,

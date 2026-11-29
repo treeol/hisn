@@ -4491,7 +4491,7 @@ for line in sys.stdin:
       # mount(8): mount(8) prints "must be superuser" before
       # the syscall is even attempted, so its output cannot
       # distinguish EPERM from the userspace capability
-      # check. Verified on .213 HEAD (leak-head.log): the
+      # check. Verified on the CI host HEAD (leak-head.log): the
       # shell case failed with "must be superuser to use
       # mount" while the probe's mount(2) returned EPERM.
       got=$(timeout 30 "$HISN" exec --session "lim-$$" -- sh -c 'mkdir -p /tmp/cg2 2>/dev/null; '"$CX2"'/leakprobe syscall mount 2>&1; echo ---; mount -t cgroup2 none /tmp/cg2 2>&1; echo mnt_rc=$?' </dev/null 2>&1)
@@ -4589,7 +4589,7 @@ EOF
         # service's own session shares the service's placement
         # tree (same cgroup, same mechanism as services — both
         # go through child_c). The service-writes-to-file route
-        # was tried and failed twice on .213 (service did not
+        # was tried and failed twice on the CI host (service did not
         # come up with that exec line, limsvc.err empty); the
         # shared-tree exec is the honest, working evidence.
         # The probe is copied into the limsvc cwd (Landlock).

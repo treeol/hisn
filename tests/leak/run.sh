@@ -4466,7 +4466,7 @@ else
     # The fail-closed cases still run: a host that cannot delegate
     # is exactly where the refusal must be asserted.
     LIM_FC_OUT=$(timeout 30 env -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR \
-      "$HISN" run --policy "$LIM_POL" --session-id "limfc-$$" --memory 256M --detach 2>&1)
+      "$HISN" run --policy "$LIM_POL" --session-id "limfc-$$" --cwd "$LIM_CWD" --memory 256M --detach 2>&1)
     LIM_FC_RC=$?
     case "$LIM_FC_OUT$LIM_FC_RC" in
       *"E_LIMITS_UNAVAILABLE"*125*) pass "LIM fail-closed without systemd-run: exit 125 E_LIMITS_UNAVAILABLE" ;;
@@ -4492,7 +4492,7 @@ else
           esac
         done < "$HERE/MANIFEST"
         LIM_FC_OUT=$(timeout 30 env -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR \
-          "$HISN" run --policy "$LIM_POL" --session-id "limfc-$$" --memory 256M --detach 2>&1)
+          "$HISN" run --policy "$LIM_POL" --session-id "limfc-$$" --cwd "$LIM_CWD" --memory 256M --detach 2>&1)
         LIM_FC_RC=$?
         case "$LIM_FC_OUT$LIM_FC_RC" in
           *"E_LIMITS_UNAVAILABLE"*125*) pass "LIM fail-closed without systemd-run: exit 125 E_LIMITS_UNAVAILABLE" ;;
@@ -4806,7 +4806,7 @@ for s in json.load(sys.stdin)["sessions"]:
       # start an unlimited session. (PATH tricks cannot work:
       # systemd-run is found by absolute probe of /usr/bin, /bin.)
       LIM_FC_OUT=$(timeout 30 env -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR \
-        "$HISN" run --policy "$LIM_POL" --session-id "limfc-$$" --memory 256M --detach 2>&1)
+        "$HISN" run --policy "$LIM_POL" --session-id "limfc-$$" --cwd "$LIM_CWD" --memory 256M --detach 2>&1)
       LIM_FC_RC=$?
       case "$LIM_FC_OUT$LIM_FC_RC" in
         *"E_LIMITS_UNAVAILABLE"*125*) pass "LIM fail-closed without systemd-run: exit 125 E_LIMITS_UNAVAILABLE" ;;

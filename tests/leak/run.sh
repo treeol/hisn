@@ -5108,6 +5108,16 @@ if [ -f "$MANIFEST" ]; then
   while IFS= read -r id; do
     [ -z "$id" ] && continue
     case "$id" in \#*) continue ;; esac
+    # RDY has two mutually-exclusive emitted forms (with and without
+    # the --memory mode); they are listed as two entries but only one
+    # of them can ever be emitted. Track which form was used so the
+    # other one is not reported as missing.
+    case "$id" in
+      "RDY: exec and ls immediately after run --detach (10/10 per mode, both modes)")
+        [ "$RDY_MODES" = "plain mem" ] || continue ;;
+      "RDY: exec and ls immediately after run --detach (10/10 plain mode; --memory not supported by this binary)")
+        [ "$RDY_MODES" = "plain mem" ] && continue ;;
+    esac
     case "$id" in
       *": "*)
         want_id=${id%%: *} want_txt=${id#*: }

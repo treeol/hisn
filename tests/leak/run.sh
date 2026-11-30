@@ -4365,6 +4365,40 @@ else
   fi
 fi
 
+# ================================================ RDY: immediate start
+# 0.7.0 regression case: `hisn run --detach` prints "<id> ready" and
+# exits 0. A caller that executes `hisn exec` or `hisn ls --json`
+# immediately — no poll, no sleep — must find the session listable
+# and its control socket accepting. Runs 10 iterations per mode
+# (no-limits and --memory 512M), each in its own session id; one
+# PASS line if every iteration succeeds, one FAIL per miss.
+RDY_POL="$WORK/rdy.toml"
+RDY_CWD=$(new_cwd rdy)
+write_policy "$RDY_POL" "$RDY_CWD"
+RDY_ALL_OK=1
+for mode in plain mem; do
+  for n in $(seq 1 10); do
+    sid="rdy-${mode}-${n}-$$"
+    RUN_ARGS=()
+    [ "$mode" = mem ] && RUN_ARGS=(--memory 512M)
+    "$HISN" run --policy "$RDY_POL" --session-id "$sid" --detach "${RUN_ARGS[@]}" \
+      </dev/null >"$WORK/rdy-${mode}.out" 2>"$WORK/rdy-${mode}.err"
+    rdy_rc=$?
+    rdy_ls=0; rdy_exec=0
+    if [ "$rdy_rc" = 0 ]; then
+      "$HISN" ls --json 2>/dev/null | grep -q "$sid" && rdy_ls=1
+      timeout 30 "$HISN" exec --session "$sid" -- true </dev/null >/dev/null 2>&1 && rdy_exec=1
+    fi
+    if [ "$rdy_ls" != 1 ] || [ "$rdy_exec" != 1 ]; then
+      RDY_ALL_OK=0
+      fail "RDY-$mode iteration $n" "ls=$rdy_ls exec=$rdy_exec rc=$rdy_rc err=$(head -c 200 "$WORK/rdy-${mode}.err")"
+    fi
+    timeout 10 "$HISN" kill --session "$sid" </dev/null >/dev/null 2>&1 || true
+  done
+done
+rm -rf "$RDY_CWD"
+[ "$RDY_ALL_OK" = 1 ] && pass "RDY exec and ls immediately after run --detach (10/10 per mode, both modes)"
+
 # ================================================ LIM: session cgroup limits (0.7.0)
 # Mechanism S end-to-end. Every check is host-side: the sandbox cannot see
 # or write its own limits (no /sys/fs/cgroup inside), every exec/service

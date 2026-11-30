@@ -237,3 +237,4 @@ LIM: pids.max fork loop stops at max
 LIM: stop cause oom
 LIM: crash recovery leaves no scope
 LIM: crash recovery allows id reuse
+RDY: exec and ls immediately after run --detach (10/10 per mode, both modes)

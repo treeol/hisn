@@ -64,7 +64,7 @@ $line"
 run_prune_prefix_check() {
   step 0 "prune-prefix check (no bare ls --prune in tests or scripts)"
   local bare
-  bare=$(grep -rn 'ls --prune' tests/ scripts/ 2>/dev/null | grep -v -- '--name-prefix' | grep -v '^Binary' | grep -vE ':[0-9]+:\s*#' || true)
+  bare=$(grep -rn 'ls --prune' tests/ scripts/ 2>/dev/null | grep -v -- '--name-prefix' | grep -v '^Binary' | grep -vE ':[0-9]+:\s*#' | grep -v 'scripts/release-gate.sh' || true)
   if [ -n "$bare" ]; then
     fail "prune-prefix" "bare ls --prune without --name-prefix found:$bare"
   fi

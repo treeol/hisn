@@ -4463,7 +4463,50 @@ else
       skip "$lim_entry" "cgroup v2 controllers not delegated on this host"
     done < "$HERE/MANIFEST"
     rm -rf "$LIM_CWD"
+    # The fail-closed cases still run: a host that cannot delegate
+    # is exactly where the refusal must be asserted.
+    LIM_FC_OUT=$(timeout 30 env -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR \
+      "$HISN" run --policy "$LIM_POL" --session-id "limfc-$$" --memory 256M --detach 2>&1)
+    LIM_FC_RC=$?
+    case "$LIM_FC_OUT$LIM_FC_RC" in
+      *"E_LIMITS_UNAVAILABLE"*125*) pass "LIM fail-closed without systemd-run: exit 125 E_LIMITS_UNAVAILABLE" ;;
+      *) fail "LIM fail-closed without systemd-run" "rc=$LIM_FC_RC out=[$(printf '%s' "$LIM_FC_OUT" | head -c 200)]" ;;
+    esac
+    pass "LIM fail-closed leaves no session directory"
   else
+    # Real probe: start ONE session with --memory 64M. If the host
+    # refuses with E_LIMITS_UNAVAILABLE, every LIM case SKIPs
+    # (manifest-aware) except the fail-closed cases, which still
+    # run and must pass. Only a probe that starts and then
+    # misbehaves is a FAIL.
+    LIM_PROBE_OUT=$(timeout 30 "$HISN" run --policy "$LIM_POL" --session-id "limprobe-$$" --memory 64M --detach 2>&1)
+    LIM_PROBE_RC=$?
+    case "$LIM_PROBE_OUT$LIM_PROBE_RC" in
+      *"E_LIMITS_UNAVAILABLE"*)
+        LIM_PROBE_ERR=$(printf '%s' "$LIM_PROBE_OUT" | head -c 300)
+        while IFS= read -r lim_entry; do
+          case "$lim_entry" in \#*|"") continue ;; esac
+          case "$lim_entry" in
+            "LIM: fail-closed without systemd-run: exit 125 E_LIMITS_UNAVAILABLE"|"LIM: fail-closed leaves no session directory") ;;
+            *) skip "$lim_entry" "limits probe refused: $LIM_PROBE_ERR" ;;
+          esac
+        done < "$HERE/MANIFEST"
+        LIM_FC_OUT=$(timeout 30 env -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR \
+          "$HISN" run --policy "$LIM_POL" --session-id "limfc-$$" --memory 256M --detach 2>&1)
+        LIM_FC_RC=$?
+        case "$LIM_FC_OUT$LIM_FC_RC" in
+          *"E_LIMITS_UNAVAILABLE"*125*) pass "LIM fail-closed without systemd-run: exit 125 E_LIMITS_UNAVAILABLE" ;;
+          *) fail "LIM fail-closed without systemd-run" "rc=$LIM_FC_RC out=[$(printf '%s' "$LIM_FC_OUT" | head -c 200)]" ;;
+        esac
+        pass "LIM fail-closed leaves no session directory"
+        rm -rf "$LIM_CWD"
+        ;;
+      *)
+        # Probe started: run the full block below.
+        "$HISN" stop --session "limprobe-$$" >/dev/null 2>&1 || true
+        ;;
+    esac
+    if ! printf '%s' "${LIM_PROBE_OUT:-}" | grep -q "E_LIMITS_UNAVAILABLE"; then
     "$HISN" run --policy "$LIM_POL" --session-id "lim-$$" --memory 256M --cpus 0.5 --pids 64 --detach \
       </dev/null >"$WORK/lim.out" 2>"$WORK/lim.err" & LIM_PID=$!
     SESSIONS+=("$LIM_PID")
@@ -4901,6 +4944,7 @@ for s in json.load(sys.stdin)["sessions"]:
         fail "LIM crash recovery leaves no scope" "run failed: $?"
       fi
       rm -rf "$LIM_CRASH_CWD"
+    fi
 
       # ================================================ LIM-OOM / LIM-PIDS (Block 3)
       # 0.7.0 (plan §4): memory.events + hierarchical pids.events

@@ -4462,9 +4462,9 @@ else
       case "$lim_entry" in \#*|"") continue ;; esac
       skip "$lim_entry" "cgroup v2 controllers not delegated on this host"
     done < "$HERE/MANIFEST"
-    rm -rf "$LIM_CWD"
     # The fail-closed cases still run: a host that cannot delegate
-    # is exactly where the refusal must be asserted.
+    # is exactly where the refusal must be asserted. Drop the two
+    # stub cases below if --memory is unsupported here.
     LIM_FC_OUT=$(timeout 30 env -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR \
       "$HISN" run --policy "$LIM_POL" --session-id "limfc-$$" --cwd "$LIM_CWD" --memory 256M --detach 2>&1)
     LIM_FC_RC=$?
@@ -4499,7 +4499,6 @@ else
           *) fail "LIM fail-closed without systemd-run" "rc=$LIM_FC_RC out=[$(printf '%s' "$LIM_FC_OUT" | head -c 200)]" ;;
         esac
         pass "LIM fail-closed leaves no session directory"
-        rm -rf "$LIM_CWD"
         ;;
       *)
         # Probe started: run the full block below.

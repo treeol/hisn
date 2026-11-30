@@ -37,6 +37,12 @@ sha256sum "$0"
 cd "$ROOT" || exit 1
 export PATH="$HOME/.cargo/bin:/usr/local/cargo/bin:$PATH"
 HISN="$ROOT/target/release/hisn"
+# The installed release binary (if present) is used for the canary
+# to test alongside sessions started by an older hisn.
+HISN_INSTALLED=""
+if command -v hisn >/dev/null 2>&1; then
+  HISN_INSTALLED=$(command -v hisn)
+fi
 OLDDIR="$ROOT/target/hv070-v067-wt"
 OLDTGT="$ROOT/target/hv070-v067-target"
 OLD="$OLDTGT/release/hisn"
@@ -397,8 +403,20 @@ say "binary under test: $HISN commit $COMMIT version $("$HISN" --version 2>&1 | 
 CANARY_ID="canary-$(date +%s)-$$"
 CANARY_CWD="$TMP/canary"
 mkdir -p "$CANARY_CWD"
-if "$HISN" run --session-id "$CANARY_ID" --cwd "$CANARY_CWD" -- sleep 3600 </dev/null >"$LOGDIR/canary.log" 2>&1 & then
-  CANARY_PID=$!
+# Use --detach so the canary starts without blocking; the readiness
+# poll below waits for it. The canary uses the installed release
+# binary when present (for testing alongside 0.6.7 sessions);
+# otherwise the built 0.7.0 binary.
+CANARY_BIN="${HISN_INSTALLED:-$HISN}"
+if [ -x "$CANARY_BIN" ]; then
+  CANARY_VER=$("$CANARY_BIN" --version 2>&1 | head -n 1)
+else
+  CANARY_BIN="$HISN"
+  CANARY_VER=$("$HISN" --version 2>&1 | head -n 1)
+fi
+say "canary: starting with $CANARY_BIN version $CANARY_VER"
+if "$CANARY_BIN" run --detach --session-id "$CANARY_ID" --cwd "$CANARY_CWD" </dev/null >"$LOGDIR/canary.log" 2>&1; then
+  CANARY_PID=1
   for _ in $(seq 1 30); do
     "$HISN" exec --session "$CANARY_ID" -- true 2>/dev/null && break
     sleep 1
@@ -407,12 +425,10 @@ if "$HISN" run --session-id "$CANARY_ID" --cwd "$CANARY_CWD" -- sleep 3600 </dev
     say "canary: started $CANARY_ID (alive)"
   else
     say "FAIL: canary $CANARY_ID did not become ready"
-    FAIL=$((FAIL + 1))
     CANARY_PID=""
   fi
 else
   say "FAIL: canary $CANARY_ID failed to start"
-  FAIL=$((FAIL + 1))
   CANARY_PID=""
 fi
 

@@ -238,3 +238,4 @@ LIM: stop cause oom
 LIM: crash recovery leaves no scope
 LIM: crash recovery allows id reuse
 RDY: exec and ls immediately after run --detach (10/10 per mode, both modes)
+RDY: exec and ls immediately after run --detach (10/10 plain mode; --memory not supported by this binary)

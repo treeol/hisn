@@ -4376,7 +4376,14 @@ RDY_POL="$WORK/rdy.toml"
 RDY_CWD=$(new_cwd rdy)
 write_policy "$RDY_POL" "$RDY_CWD"
 RDY_ALL_OK=1
-for mode in plain mem; do
+RDY_MODES="plain"
+# The --memory mode is a 0.7.0 feature: on older binaries (0.6.7) the
+# flag does not exist and every iteration fails with rc=2. Feature-
+# detect it so the RDY case measures the ready race, not the flag.
+if "$HISN" run --help 2>/dev/null | grep -q -- '--memory'; then
+  RDY_MODES="plain mem"
+fi
+for mode in $RDY_MODES; do
   for n in $(seq 1 10); do
     sid="rdy-${mode}-${n}-$$"
     RUN_ARGS=()
@@ -4397,7 +4404,11 @@ for mode in plain mem; do
   done
 done
 rm -rf "$RDY_CWD"
-[ "$RDY_ALL_OK" = 1 ] && pass "RDY exec and ls immediately after run --detach (10/10 per mode, both modes)"
+if [ "$RDY_MODES" = "plain mem" ]; then
+  [ "$RDY_ALL_OK" = 1 ] && pass "RDY exec and ls immediately after run --detach (10/10 per mode, both modes)"
+else
+  [ "$RDY_ALL_OK" = 1 ] && pass "RDY exec and ls immediately after run --detach (10/10 plain mode; --memory not supported by this binary)"
+fi
 
 # ================================================ LIM: session cgroup limits (0.7.0)
 # Mechanism S end-to-end. Every check is host-side: the sandbox cannot see

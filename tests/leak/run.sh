@@ -1563,7 +1563,6 @@ SESSIONS+=("$L31_PID")
 l31_ready=0
 for i in $(seq 1 200); do
   "$HISN" ls --json 2>/dev/null | grep -q l31-$$ && { l31_ready=1; break; }
-  kill -0 "$L31_PID" 2>/dev/null || break
   sleep 0.1
 done
 if [ "$l31_ready" = 1 ]; then
@@ -4415,7 +4414,6 @@ else
     lim_ready=0
     for i in $(seq 1 150); do
       "$HISN" ls --json 2>/dev/null | grep -q "lim-$$" && { lim_ready=1; break; }
-      kill -0 "$LIM_PID" 2>/dev/null || break
       sleep 0.1
     done
     if [ "$lim_ready" != 1 ]; then
@@ -4782,7 +4780,6 @@ for s in json.load(sys.stdin)["sessions"]:
         limcrash_ready=0
         for i in $(seq 1 150); do
           "$HISN" ls --json 2>/dev/null | grep -q "limcrash-$$" && { limcrash_ready=1; break; }
-          kill -0 "$LIMCRASH_PID" 2>/dev/null || break
           sleep 0.1
         done
         if [ "$limcrash_ready" != 1 ]; then

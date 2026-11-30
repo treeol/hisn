@@ -4417,6 +4417,17 @@ fi
 # /proc/<pid>/cgroup), `ls --json` reports limits + usage, and stop
 # leaves no `hisn-*.scope` behind. systemd-run absent from PATH => exit
 # 125 E_LIMITS_UNAVAILABLE. Skips cleanly without a user manager.
+# The whole block needs the 0.7.0 --memory flag; on binaries without
+# it (e.g. 0.6.7) every LIM entry is a named SKIP so the manifest
+# guard is satisfied (the same feature gate as RDY above).
+lim_memory_ok=0
+"$HISN" run --help 2>/dev/null | grep -q -- '--memory' && lim_memory_ok=1
+if [ "$lim_memory_ok" != 1 ]; then
+  while IFS= read -r lim_entry; do
+    case "$lim_entry" in \#*|"") continue ;; esac
+    case "$lim_entry" in LIM:*) skip "$lim_entry" "binary has no --memory flag (0.7.0 feature)" ;; esac
+  done < "$HERE/MANIFEST"
+else
 lim_systemd=1
 for t in /usr/bin/systemd-run /bin/systemd-run; do
   [ -x "$t" ] && lim_systemd=0
@@ -5094,6 +5105,7 @@ for line in sys.stdin:
     rm -rf "$LIM_CWD"
     [ -n "${LIM_SVC_CWD:-}" ] && rm -rf "$LIM_SVC_CWD"
   fi
+fi
 fi
 
 # Every id in MANIFEST must produce at least one line. A missing id means

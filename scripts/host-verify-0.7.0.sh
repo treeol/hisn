@@ -38,11 +38,21 @@ cd "$ROOT" || exit 1
 export PATH="$HOME/.cargo/bin:/usr/local/cargo/bin:$PATH"
 HISN="$ROOT/target/release/hisn"
 # The installed release binary (if present) is used for the canary
-# to test alongside sessions started by an older hisn.
+# to test alongside sessions started by an older hisn. A stale hisn
+# (older than 0.6.0) is NOT used: its `run --detach` stays in the
+# foreground, which would hang this script. The version check below
+# (after the build) picks the installed binary only if it is
+# >= 0.6.0, and falls back to the built binary under test.
 HISN_INSTALLED=""
 if command -v hisn >/dev/null 2>&1; then
   HISN_INSTALLED=$(command -v hisn)
 fi
+# ver_cmp_ge A B: true if version A >= B (A unset/empty => false).
+ver_cmp_ge() {
+  local a=${1#hisn } b=$2
+  [ -n "$a" ] || return 1
+  [ "$(printf '%s\n%s\n' "$b" "$a" | sort -V | head -n 1)" = "$b" ]
+}
 OLDDIR="$ROOT/target/hv070-v067-wt"
 OLDTGT="$ROOT/target/hv070-v067-target"
 OLD="$OLDTGT/release/hisn"
@@ -405,17 +415,32 @@ CANARY_CWD="$TMP/canary"
 mkdir -p "$CANARY_CWD"
 # Use --detach so the canary starts without blocking; the readiness
 # poll below waits for it. The canary uses the installed release
-# binary when present (for testing alongside 0.6.7 sessions);
-# otherwise the built 0.7.0 binary.
-CANARY_BIN="${HISN_INSTALLED:-$HISN}"
-if [ -x "$CANARY_BIN" ]; then
-  CANARY_VER=$("$CANARY_BIN" --version 2>&1 | head -n 1)
-else
-  CANARY_BIN="$HISN"
-  CANARY_VER=$("$HISN" --version 2>&1 | head -n 1)
+# binary when present and >= 0.6.0 (for testing alongside 0.6.7
+# sessions); otherwise the built 0.7.0 binary. A stale pre-0.6.0
+# hisn on PATH (or HISN_INSTALLED) is rejected: its `run --detach`
+# stays in the foreground and would hang this script.
+CANARY_BIN="$HISN"
+CANARY_WHY="built binary under test (no installed release binary)"
+if [ -x "${HISN_INSTALLED:-}" ]; then
+  INST_VER=$("$HISN_INSTALLED" --version 2>&1 | head -n 1)
+  if ver_cmp_ge "$INST_VER" "0.6.0"; then
+    CANARY_BIN="$HISN_INSTALLED"
+    CANARY_WHY="installed release binary (version $INST_VER >= 0.6.0)"
+  else
+    CANARY_WHY="built binary under test (installed hisn is $INST_VER < 0.6.0; its run --detach stays in the foreground)"
+  fi
 fi
-say "canary: starting with $CANARY_BIN version $CANARY_VER"
-if "$CANARY_BIN" run --detach --session-id "$CANARY_ID" --cwd "$CANARY_CWD" </dev/null >"$LOGDIR/canary.log" 2>&1; then
+CANARY_VER=$("$CANARY_BIN" --version 2>&1 | head -n 1)
+say "canary: starting with $CANARY_BIN version $CANARY_VER ($CANARY_WHY)"
+timeout 30 "$CANARY_BIN" run --detach --session-id "$CANARY_ID" --cwd "$CANARY_CWD" </dev/null >"$LOGDIR/canary.log" 2>&1
+CANARY_START_RC=$?
+if [ "$CANARY_START_RC" -eq 124 ]; then
+  # Timeout: the start did not return within 30 s (a pre-0.6.0
+  # binary whose --detach stays in the foreground would do this).
+  # Report as a named FAIL and never hang the script.
+  say "FAIL: canary $CANARY_ID start timed out after 30 s (binary $CANARY_BIN version $CANARY_VER)"
+  CANARY_PID=""
+elif [ "$CANARY_START_RC" = 0 ]; then
   CANARY_PID=1
   for _ in $(seq 1 30); do
     "$HISN" exec --session "$CANARY_ID" -- true 2>/dev/null && break
@@ -428,7 +453,7 @@ if "$CANARY_BIN" run --detach --session-id "$CANARY_ID" --cwd "$CANARY_CWD" </de
     CANARY_PID=""
   fi
 else
-  say "FAIL: canary $CANARY_ID failed to start"
+  say "FAIL: canary $CANARY_ID failed to start (exit $CANARY_START_RC)"
   CANARY_PID=""
 fi
 

@@ -431,8 +431,10 @@ pub fn cleanup_stale(roots: &[PathBuf], uid: u32) {
             continue;
         }
         // hisn-ownership proof: the cgroup path must contain the
-        // session id (the scope cgroup is `hisn-<id>.scope`).
-        let scope_dir = find_scope_dir(id);
+        // session id (the scope cgroup is `hisn-<id>.scope`). The
+        // discovery is layout-free: inside the scope it is the
+        // process's own subpath; outside, a bounded name walk.
+        let scope_dir = find_scope_dir_for(id);
         let Some(scope_dir) = scope_dir else {
             // Unknown cgroup layout (not
             // user@UID.service/app.slice): never guess —
@@ -617,43 +619,53 @@ fn unit_older_than_monotonic(systemctl: &Path, unit: &str, grace_secs: u64) -> b
     boot_us.saturating_sub(entered_us) > grace_secs * 1_000_000
 }
 
-/// Find the scope cgroup dir whose path ends with
-/// `hisn-<id>.scope` under `/sys/fs/cgroup` (one level under the
-/// transient's parent; we walk the slice dirs we can see).
-fn find_scope_dir(id: &str) -> Option<PathBuf> {
-    find_scope_dir_in(id, Path::new(CGROUP_ROOT))
+/// Find the scope cgroup dir for `hisn-<id>.scope`, preferring the
+/// scope's own cgroup location: the launcher is inside its own
+/// transient scope, so `/proc/self/cgroup` (this process's own
+/// subpath) IS the scope path — no fixed slice layout is assumed.
+/// Falls back to a bounded tree walk under `CGROUP_ROOT` for
+/// callers outside the scope (stale cleanup via `hisn ls --prune`.
+pub fn find_scope_dir_for(id: &str) -> Option<PathBuf> {
+    find_scope_dir_for_in(id, Path::new(CGROUP_ROOT))
 }
 
-/// The testable core of [`find_scope_dir`]: searches the layout
-/// a transient user scope lives under
-/// (`user.slice/user-<uid>.slice/user@<uid>.service/app.slice/`,
-/// Block 0 probe + plan §7 R4). Older/hybrid trees can fall back
-/// to the shorter form. When neither layout exists — e.g. a
-/// cgroup tree the host reorganised — it returns `None`.
-pub fn find_scope_dir_in(id: &str, root: &Path) -> Option<PathBuf> {
+/// The testable core of [`find_scope_dir_for`].
+pub fn find_scope_dir_for_in(id: &str, root: &Path) -> Option<PathBuf> {
+    // The transient unit name is `hisn-<id>.scope`; its cgroup is
+    // the same name. This process (inside the scope's launcher)
+    // knows its own subpath — the scope path is that subpath.
+    if let Ok(sub) = own_cgroup_subpath()
+        && sub.rsplit('/').next() == Some(&format!("hisn-{id}.scope"))
+    {
+        let p = Path::new(CGROUP_ROOT).join(&sub);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    // Callers that are NOT inside the scope (stale scope cleanup
+    // from `hisn ls --prune` on a host where the scope's own
+    // process is gone): bounded walk to depth 6 looking for the
+    // exact unit name. This never guesses a slice layout — it
+    // finds the scope by name wherever the host put it.
     let want = format!("hisn-{id}.scope");
-    // The transient scope lives under
-    // user.slice/user-<uid>.slice/user@<uid>.service/app.slice/.
-    // 0.7.0 Gate B2: earlier code searched the wrong slices.
-    let uid = rustix::process::getuid().as_raw();
-    let mut bases = vec![
-        root.join(format!(
-            "user.slice/user-{uid}.slice/user@{uid}.service/app.slice"
-        )),
-        root.join(format!(
-            "user.slice/user-{uid}.slice/user@{uid}.service/session.slice"
-        )),
-        root.join(format!("user.slice/user@{uid}.service/app.slice")),
-        root.join(format!("user.slice/user@{uid}.service/session.slice")),
-    ];
-    // Also the direct child case.
-    while let Some(base) = bases.pop() {
-        if let Ok(rd) = std::fs::read_dir(&base) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.file_name().is_some_and(|n| *n == *want) {
-                    return Some(p);
-                }
+    let mut stack: Vec<(PathBuf, u8)> = vec![(root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 6 {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.file_name().is_some_and(|n| *n == *want) && p.is_dir() {
+                return Some(p);
+            }
+        }
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push((p, depth + 1));
             }
         }
     }
@@ -664,8 +676,16 @@ fn read_trim(path: &Path) -> io::Result<String> {
     std::fs::read_to_string(path).map(|s| s.trim().to_owned())
 }
 
-fn write_str(path: &Path, value: &str) -> io::Result<()> {
-    std::fs::write(path, value)
+/// Wrap a cgroup step's error with the step name and path, so a
+/// fail-closed `E_LIMITS_UNAVAILABLE` names *which* operation
+/// failed instead of a bare "No such file or directory".
+fn named(step: &str, path: &Path, r: io::Result<()>) -> io::Result<()> {
+    r.map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("{step} {}: {e}", path.display()),
+        )
+    })
 }
 
 /// The scope's own cgroup subpath (relative to `/sys/fs/cgroup`)
@@ -790,12 +810,27 @@ pub struct ScopeSetup {
 /// This process must already be the scope's main process
 /// (the `systemd-run --scope` exec target).
 pub fn setup_scope(limits: &Limits) -> io::Result<ScopeSetup> {
-    let sub = own_cgroup_subpath()?;
+    let sub = own_cgroup_subpath().map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("scope dir lookup (own cgroup subpath from /proc/self/cgroup): {e}"),
+        )
+    })?;
     let scope_dir = Path::new(CGROUP_ROOT).join(&sub);
+    if !scope_dir.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "scope dir lookup {}: no such cgroup directory (layout differs from /proc/self/cgroup's {}?)",
+                scope_dir.display(),
+                sub
+            ),
+        ));
+    }
     let sup = scope_dir.join("supervisor");
     let sess = scope_dir.join("session");
-    std::fs::create_dir(&sup)?;
-    std::fs::create_dir(&sess)?;
+    named("child cgroup mkdir", &sup, std::fs::create_dir(&sup))?;
+    named("child cgroup mkdir", &sess, std::fs::create_dir(&sess))?;
     // Open dirfds BEFORE any unshare (plan §3 B6).
     let session_fd = open_dir(&sess)?;
     let _sup_fd = open_dir(&sup)?;
@@ -815,24 +850,43 @@ pub fn setup_scope(limits: &Limits) -> io::Result<ScopeSetup> {
     if !kill_file.exists() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "session/cgroup.kill is missing (kernel < 5.14?)",
+            format!(
+                "child cgroup mkdir {}: session/cgroup.kill is missing (kernel < 5.14?)",
+                sess.display()
+            ),
         ));
     }
     // Enable only the controllers the session needs.
     if limits.memory_bytes.is_some() || limits.swap_bytes.is_some() {
-        write_str(&scope_dir.join("cgroup.subtree_control"), "+memory")?;
+        named(
+            "controller enable",
+            &scope_dir.join("cgroup.subtree_control"),
+            write_str(&scope_dir.join("cgroup.subtree_control"), "+memory"),
+        )?;
     }
     if limits.cpu_quota.is_some() {
-        write_str(&scope_dir.join("cgroup.subtree_control"), "+cpu")?;
+        named(
+            "controller enable",
+            &scope_dir.join("cgroup.subtree_control"),
+            write_str(&scope_dir.join("cgroup.subtree_control"), "+cpu"),
+        )?;
     }
     if limits.pids.is_some() {
-        write_str(&scope_dir.join("cgroup.subtree_control"), "+pids")?;
+        named(
+            "controller enable",
+            &scope_dir.join("cgroup.subtree_control"),
+            write_str(&scope_dir.join("cgroup.subtree_control"), "+pids"),
+        )?;
     }
-    assert_domain(&scope_dir)?;
-    assert_domain(&sess)?;
+    named("domain assert", &scope_dir, assert_domain(&scope_dir))?;
+    named("domain assert", &sess, assert_domain(&sess))?;
     // Write the limits into session/.
     if let Some(m) = limits.memory_bytes {
-        write_str(&sess.join("memory.max"), &m.to_string())?;
+        named(
+            "limit write",
+            &sess.join("memory.max"),
+            write_str(&sess.join("memory.max"), &m.to_string()),
+        )?;
     }
     if let Some(s) = limits.swap_bytes {
         // Swap-disabled hosts: tolerate a missing memory.swap.max
@@ -845,10 +899,18 @@ pub fn setup_scope(limits: &Limits) -> io::Result<ScopeSetup> {
         }
     }
     if let Some(q) = limits.cpu_quota {
-        write_str(&sess.join("cpu.max"), &format!("{q} {}", CPU_PERIOD_US))?;
+        named(
+            "limit write",
+            &sess.join("cpu.max"),
+            write_str(&sess.join("cpu.max"), &format!("{q} {}", CPU_PERIOD_US)),
+        )?;
     }
     if let Some(p) = limits.pids {
-        write_str(&sess.join("pids.max"), &p.to_string())?;
+        named(
+            "limit write",
+            &sess.join("pids.max"),
+            write_str(&sess.join("pids.max"), &p.to_string()),
+        )?;
     }
     Ok(ScopeSetup {
         session_subpath: format!("{sub}/session"),
@@ -1425,46 +1487,39 @@ mod tests {
 
     #[test]
     fn stale_cleanup_skips_unknown_cgroup_layout() {
-        // find_scope_dir_in searches the known layouts; a tree
-        // without them — or with the unit in a different layout —
-        // yields None. The primary layout is user-UID.slice/
-        // user@UID.service/app.slice (Block 0 probe).
+        // find_scope_dir_for_in finds the scope by NAME wherever
+        // the host put it — unknown layouts are found, not
+        // skipped. A tree without the scope yields None.
         let d = tempfile::tempdir().unwrap();
         let root = d.path();
-        assert!(find_scope_dir_in("abc", root).is_none());
+        assert!(find_scope_dir_for_in("abc", root).is_none());
 
-        // Foreign layout: the unit exists, but not under any
-        // user@UID.service slice.
-        let uid = rustix::process::getuid().as_raw();
+        // Foreign layout: the unit exists under an unknown slice —
+        // still found by name.
         let foreign = root.join("custom.slice");
-        std::fs::create_dir_all(foreign.join("hisn-abc.scope")).unwrap();
-        assert!(find_scope_dir_in("abc", root).is_none());
-
-        // Wrong uid's layout: never claimed.
-        let wrong = root.join(format!(
-            "user.slice/user-{}.slice/user@{}.service/app.slice",
-            uid + 1,
-            uid + 1
-        ));
-        std::fs::create_dir_all(&wrong).unwrap();
-        std::fs::create_dir_all(wrong.join("hisn-abc.scope")).unwrap();
-        assert!(find_scope_dir_in("abc", root).is_none());
+        let target = foreign.join("hisn-abc.scope");
+        std::fs::create_dir_all(&target).unwrap();
+        assert_eq!(find_scope_dir_for_in("abc", root), Some(target));
 
         // Known layouts: found (primary, fallback app.slice and
         // session.slice).
         for layout in [
-            format!("user.slice/user-{uid}.slice/user@{uid}.service/app.slice"),
-            format!("user.slice/user-{uid}.slice/user@{uid}.service/session.slice"),
-            format!("user.slice/user@{uid}.service/app.slice"),
-            format!("user.slice/user@{uid}.service/session.slice"),
+            "user.slice/user-1000.slice/user@1000.service/app.slice",
+            "user.slice/user-1000.slice/user@1000.service/session.slice",
+            "user.slice/user@1000.service/app.slice",
+            "user.slice/user@1000.service/session.slice",
         ] {
             let d2 = tempfile::tempdir().unwrap();
             let root2 = d2.path();
-            let dir = root2.join(&layout);
+            let dir = root2.join(layout);
             std::fs::create_dir_all(&dir).unwrap();
             let target = dir.join("hisn-abc.scope");
             std::fs::create_dir_all(&target).unwrap();
-            assert_eq!(find_scope_dir_in("abc", root2), Some(target), "{layout:?}");
+            assert_eq!(
+                find_scope_dir_for_in("abc", root2),
+                Some(target),
+                "{layout:?}"
+            );
         }
     }
 

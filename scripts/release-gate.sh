@@ -64,10 +64,7 @@ $line"
 run_prune_prefix_check() {
   step 0 "prune-prefix check (no bare ls --prune in tests or scripts)"
   local bare
-  bare=$(grep -rn 'ls --prune' tests/ scripts/ 2>/dev/null | grep -v -- '--name-prefix' | grep -v '^Binary' | while IFS= read -r line; do
-    # Strip the file:line: prefix to check if the content is a comment.
-    case "$line" in *":#"*) ;; *) echo "$line" ;; esac
-  done || true)
+  bare=$(grep -rn 'ls --prune' tests/ scripts/ 2>/dev/null | grep -v -- '--name-prefix' | grep -v '^Binary' | grep -vE ':[0-9]+:\s*#' || true)
   if [ -n "$bare" ]; then
     fail "prune-prefix" "bare ls --prune without --name-prefix found:$bare"
   fi

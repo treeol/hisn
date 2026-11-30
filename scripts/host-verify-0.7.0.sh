@@ -586,7 +586,7 @@ fi
 # Stop the canary session.
 if [ -n "${CANARY_PID:-}" ]; then
   "$HISN" stop --session "$CANARY_ID" >/dev/null 2>&1 || true
-  rm -rf "$RUNTIME_ROOT/$CANARY_ID" 2>/dev/null || true
+  "$HISN" kill --session "$CANARY_ID" >/dev/null 2>&1 || true
 fi
 
 say "log=$LOGDIR"

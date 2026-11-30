@@ -4745,9 +4745,14 @@ for s in json.load(sys.stdin)["sessions"]:
       # Stop: no hisn scope is left behind. The scope only ends
       # when its cgroup empties (teardown is asynchronous), so
       # poll for up to 10 s rather than a fixed 1 s sleep.
+      # Explicitly stop the scopes: hisn kill signals the
+      # supervisor, but systemd may keep the scope unit active
+      # until the cgroup reaps.
       "$HISN" kill --session "limsvc-$$" </dev/null >/dev/null 2>&1
       "$HISN" kill --session "limnone-$$" </dev/null >/dev/null 2>&1
       "$HISN" kill --session "lim-$$" </dev/null >/dev/null 2>&1
+      systemctl --user stop "hisn-lim-$$.scope" "hisn-limsvc-$$.scope" "hisn-limnone-$$.scope" 2>/dev/null
+      systemctl --user reset-failed "hisn-lim-$$.scope" "hisn-limsvc-$$.scope" "hisn-limnone-$$.scope" 2>/dev/null
       lim_scope_gone=0
       for i in $(seq 1 100); do
         if ! systemctl --user list-units "hisn-lim-*.scope" "hisn-limsvc-*.scope" "hisn-limnone-*.scope" --no-legend 2>/dev/null | grep -q scope; then

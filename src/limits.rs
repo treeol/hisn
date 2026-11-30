@@ -656,14 +656,13 @@ pub fn find_scope_dir_for_in(id: &str, root: &Path) -> Option<PathBuf> {
         let Ok(rd) = std::fs::read_dir(&dir) else {
             continue;
         };
-        for e in rd.flatten() {
-            let p = e.path();
+        let entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        for p in &entries {
             if p.file_name().is_some_and(|n| *n == *want) && p.is_dir() {
-                return Some(p);
+                return Some(p.clone());
             }
         }
-        for e in rd.flatten() {
-            let p = e.path();
+        for p in entries {
             if p.is_dir() {
                 stack.push((p, depth + 1));
             }
@@ -674,6 +673,10 @@ pub fn find_scope_dir_for_in(id: &str, root: &Path) -> Option<PathBuf> {
 
 fn read_trim(path: &Path) -> io::Result<String> {
     std::fs::read_to_string(path).map(|s| s.trim().to_owned())
+}
+
+fn write_str(path: &Path, value: &str) -> io::Result<()> {
+    std::fs::write(path, value)
 }
 
 /// Wrap a cgroup step's error with the step name and path, so a

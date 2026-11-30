@@ -573,7 +573,6 @@ if HISN_LEAK_SECRET=topsecret AWS_SECRET_ACCESS_KEY=hunter2 SSH_AUTH_SOCK=/host/
   ok_ready=0
   for i in $(seq 1 150); do
     "$HISN" ls --json 2>/dev/null | grep -q xdet-$$ && { ok_ready=1; break; }
-    kill -0 "$DET_PID" 2>/dev/null || break
     sleep 0.1
   done
   if [ "$ok_ready" = 1 ]; then
@@ -621,7 +620,6 @@ if HISN_LEAK_SECRET=topsecret AWS_SECRET_ACCESS_KEY=hunter2 SSH_AUTH_SOCK=/host/
       SESSIONS+=("$pid")
       for i in $(seq 1 150); do
         "$HISN" ls --json 2>/dev/null | grep -q "l1c$tag-$$" && { ready=1; break; }
-        kill -0 "$pid" 2>/dev/null || break
         sleep 0.1
       done
       if [ "$ready" = 1 ]; then
@@ -838,7 +836,6 @@ L23EOF
       l23_ready=0
       for i in $(seq 1 150); do
         "$HISN" ls --json 2>/dev/null | grep -q l23-$$ && { l23_ready=1; break; }
-        kill -0 "$L23_PID" 2>/dev/null || break
         sleep 0.1
       done
       if [ "$l23_ready" = 1 ]; then
@@ -924,7 +921,6 @@ s.connect('\0hisn-leak-'+sys.argv[1])" "$L24_NAME" 2>/dev/null; then
         l24_ready=0
         for i in $(seq 1 150); do
           "$HISN" ls --json 2>/dev/null | grep -q "$L24_SID" && { l24_ready=1; break; }
-          kill -0 "$L24_SPID" 2>/dev/null || break
           sleep 0.1
         done
         if [ "$l24_ready" = 1 ]; then
@@ -1194,7 +1190,6 @@ SESSIONS+=("$L35_PID")
 l35_ready=0
 for i in $(seq 1 150); do
   "$HISN" ls --json 2>/dev/null | grep -q l35-$$ && { l35_ready=1; break; }
-  kill -0 "$L35_PID" 2>/dev/null || break
   sleep 0.1
 done
 if [ "$l35_ready" = 1 ]; then

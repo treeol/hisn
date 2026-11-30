@@ -920,23 +920,80 @@ mod tests {
     }
 
     #[test]
-    fn is_stale_false_when_stat_starttime_unreadable() {
-        // If /proc/<pid>/stat cannot be read (e.g. the pid is in
-        // another namespace and stat returns ESRCH or EPERM from
-        // our vantage), is_stale must say "not stale" — the
-        // uncertainty means we must not prune.
+    fn is_stale_true_when_pid_reused_wrong_starttime() {
+        // Socket refuses, pid alive, but starttime mismatch → stale.
         let d = tempfile::tempdir().unwrap();
         let root = d.path().join("hisn");
-        let s = SessionDir::create(&root, uid(), "stale-uncertain").unwrap();
-        // Use a pid that is very likely non-existent (2^31-1); kill
-        // returns ESRCH → stale, BUT we also need stat_starttime to
-        // fail. Actually ESRCH from kill already means stale. To
-        // test the "alive but stat fails" path we need a live pid
-        // whose stat is unreadable — hard to simulate. Instead test
-        // that a live pid with a wrong starttime IS stale (reuse):
+        let s = SessionDir::create(&root, uid(), "stale-reuse").unwrap();
         let pid = std::process::id() as i32;
         fs::write(s.pid_path(), format!("{pid} 999999")).unwrap();
-        // socket refuses (ENOENT), pid alive, starttime mismatch → stale.
+        assert!(is_stale(&s.path));
+    }
+
+    #[test]
+    fn is_stale_false_when_socket_present_and_connecting() {
+        // If the control socket exists and accepts, the session is
+        // live regardless of pid state — socket_refuses returns
+        // false → not stale.
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("hisn");
+        let s = SessionDir::create(&root, uid(), "stale-sock").unwrap();
+        // Create a socket that listens (simulates a live supervisor).
+        let sock_path = s.path.join("control.sock");
+        std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        let pid = std::process::id() as i32;
+        let starttime = sys::stat_starttime(pid).expect("own starttime");
+        fs::write(s.pid_path(), format!("{pid} {starttime}")).unwrap();
+        assert!(!is_stale(&s.path)); // socket accepts → not stale
+    }
+
+    #[test]
+    fn is_stale_false_when_pid_file_missing() {
+        // Socket refuses (ENOENT), but no supervisor.pid → not stale.
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("hisn");
+        let s = SessionDir::create(&root, uid(), "stale-nopid").unwrap();
+        // No supervisor.pid written.
+        assert!(!is_stale(&s.path));
+    }
+
+    #[test]
+    fn is_stale_false_when_pid_file_malformed() {
+        // Socket refuses, supervisor.pid exists but is garbage → not stale.
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("hisn");
+        let s = SessionDir::create(&root, uid(), "stale-malformed").unwrap();
+        fs::write(s.pid_path(), "not-a-number\n").unwrap();
+        assert!(!is_stale(&s.path));
+    }
+
+    #[test]
+    fn is_stale_false_when_starttime_field_zero() {
+        // Socket refuses, pid alive, but recorded starttime is 0
+        // (invalid) → not stale.
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("hisn");
+        let s = SessionDir::create(&root, uid(), "stale-zero").unwrap();
+        let pid = std::process::id() as i32;
+        fs::write(s.pid_path(), format!("{pid} 0")).unwrap();
+        assert!(!is_stale(&s.path));
+    }
+
+    #[test]
+    fn is_stale_true_when_pid_dead_esrch() {
+        // Socket refuses, pid is dead (ESRCH) → stale.
+        // Use a child that exits immediately.
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("hisn");
+        let s = SessionDir::create(&root, uid(), "stale-dead").unwrap();
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            std::process::exit(0);
+        }
+        let starttime = sys::stat_starttime(pid).expect("child starttime");
+        fs::write(s.pid_path(), format!("{pid} {starttime}")).unwrap();
+        let mut st = 0;
+        unsafe { libc::waitpid(pid, &mut st, 0) };
         assert!(is_stale(&s.path));
     }
 

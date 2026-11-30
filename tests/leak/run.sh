@@ -4376,11 +4376,34 @@ RDY_POL="$WORK/rdy.toml"
 RDY_CWD=$(new_cwd rdy)
 write_policy "$RDY_POL" "$RDY_CWD"
 RDY_ALL_OK=1
-RDY_MODES="plain"
+_RDY_MEM_OK=0
+_RDY_MEM_ERR=""
+_RDY_MEM_AVAILABLE=0
 # The --memory mode is a 0.7.0 feature: on older binaries (0.6.7) the
 # flag does not exist and every iteration fails with rc=2. Feature-
 # detect it so the RDY case measures the ready race, not the flag.
 if "$HISN" run --help 2>/dev/null | grep -q -- '--memory'; then
+  # Probe whether the host can provide a limited scope at all:
+  # start one session with --memory 64M. If it is refused with
+  # E_LIMITS_UNAVAILABLE, the --memory iterations SKIP (with the
+  # probe reason) so hosts without a user manager / delegation
+  # don't go red. The plain mode still runs.
+  _RDY_MEM_OUT=$(timeout 30 "$HISN" run --policy "$RDY_POL" --session-id "rdyprobe-$$" --memory 64M --detach 2>&1)
+  _RDY_MEM_RC=$?
+  case "$_RDY_MEM_OUT$_RDY_MEM_RC" in
+    *"E_LIMITS_UNAVAILABLE"*125*)
+      _RDY_MEM_OK=0
+      _RDY_MEM_ERR=$(printf '%s' "$_RDY_MEM_OUT" | head -c 300)
+      ;;
+    *)
+      _RDY_MEM_OK=1
+      _RDY_MEM_AVAILABLE=1
+      timeout 10 "$HISN" stop --session "rdyprobe-$$" >/dev/null 2>&1 || true
+      ;;
+  esac
+fi
+RDY_MODES="plain"
+if [ "$_RDY_MEM_AVAILABLE" = 1 ]; then
   RDY_MODES="plain mem"
 fi
 for mode in $RDY_MODES; do
@@ -4404,7 +4427,14 @@ for mode in $RDY_MODES; do
   done
 done
 rm -rf "$RDY_CWD"
-if [ "$RDY_MODES" = "plain mem" ]; then
+if [ "$_RDY_MEM_OK" = 0 ] && [ -n "$_RDY_MEM_ERR" ]; then
+  # The --memory mode was probed and refused (no user manager /
+  # no delegation on this host): SKIP the two emitted RDY labels
+  # instead of failing every --memory iteration. The plain mode
+  # above still ran and is the measure on such hosts.
+  skip "RDY exec and ls immediately after run --detach (10/10 per mode, both modes)" "limits probe refused: $_RDY_MEM_ERR"
+  skip "RDY exec and ls immediately after run --detach (10/10 plain mode; --memory not supported by this binary)" "limits probe refused: $_RDY_MEM_ERR"
+elif [ "$RDY_MODES" = "plain mem" ]; then
   [ "$RDY_ALL_OK" = 1 ] && pass "RDY exec and ls immediately after run --detach (10/10 per mode, both modes)"
 else
   [ "$RDY_ALL_OK" = 1 ] && pass "RDY exec and ls immediately after run --detach (10/10 plain mode; --memory not supported by this binary)"

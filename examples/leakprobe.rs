@@ -219,7 +219,8 @@ fn cmd_syscall(name: &str) -> String {
             // GPU (0.7.1): creating a device node must be
             // refused inside a session (userns without devices).
             "mknod" => syscall_result(libc::syscall(
-                libc::SYS_mknod,
+                libc::SYS_mknodat,
+                libc::AT_FDCWD,
                 c"/tmp/hisn-leakprobe-node".as_ptr(),
                 (libc::S_IFCHR | 0o666) as libc::c_uint,
                 0u32,

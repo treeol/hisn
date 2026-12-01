@@ -638,7 +638,12 @@ pub fn find_scope_dir_for_in(id: &str, root: &Path) -> Option<PathBuf> {
         && sub.rsplit('/').next() == Some(&format!("hisn-{id}.scope"))
     {
         let p = Path::new(CGROUP_ROOT).join(&sub);
-        if p.is_dir() {
+        // Validate: a real cgroup2 cgroup has `cgroup.controllers`.
+        // A directory that exists but isn't a cgroup2 cgroup (e.g.
+        // the cgroup2 mount isn't at /sys/fs/cgroup) would pass
+        // `is_dir` but `cgroup.controllers` would be missing —
+        // fall through to the walk.
+        if p.join("cgroup.controllers").is_file() {
             return Some(p);
         }
     }
@@ -658,7 +663,9 @@ pub fn find_scope_dir_for_in(id: &str, root: &Path) -> Option<PathBuf> {
         };
         let entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
         for p in &entries {
-            if p.file_name().is_some_and(|n| *n == *want) && p.is_dir() {
+            if p.file_name().is_some_and(|n| *n == *want)
+                && p.join("cgroup.controllers").is_file()
+            {
                 return Some(p.clone());
             }
         }
@@ -814,17 +821,49 @@ pub fn setup_scope(limits: &Limits) -> io::Result<ScopeSetup> {
             format!("scope dir lookup (own cgroup subpath from /proc/self/cgroup): {e}"),
         )
     })?;
-    let scope_dir = Path::new(CGROUP_ROOT).join(&sub);
-    if !scope_dir.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "scope dir lookup {}: no such cgroup directory (layout differs from /proc/self/cgroup's {}?)",
-                scope_dir.display(),
-                sub
-            ),
-        ));
-    }
+    let own_candidate = Path::new(CGROUP_ROOT).join(&sub);
+    // Validate the candidate is a real cgroup2 cgroup: a cgroup2
+    // directory always has a `cgroup.controllers` file. If the
+    // own-subpath candidate is missing or not a cgroup2 directory
+    // (e.g. the cgroup2 mount is not at /sys/fs/cgroup, or the
+    // subpath from /proc/self/cgroup doesn't map under it), fall
+    // back to the name walk. If the walk also finds nothing, the
+    // error names every candidate tried.
+    let scope_dir = if own_candidate.join("cgroup.controllers").is_file() {
+        own_candidate
+    } else {
+        // The own-subpath candidate is not a valid cgroup2 cgroup
+        // (no cgroup.controllers). Try the name walk as a fallback.
+        let unit_name = sub
+            .rsplit('/')
+            .next()
+            .unwrap_or(&sub);
+        // The id is the unit name without "hisn-" and ".scope".
+        let bare_id = unit_name
+            .strip_prefix("hisn-")
+            .and_then(|s| s.strip_suffix(".scope"))
+            .unwrap_or(unit_name);
+        match find_scope_dir_for_in(bare_id, Path::new(CGROUP_ROOT)) {
+            Some(d) if d.join("cgroup.controllers").is_file() => d,
+            other => {
+                let tried = match other {
+                    Some(d) => format!(
+                        "own-subpath {} (no cgroup.controllers); walk found {} (no cgroup.controllers)",
+                        own_candidate.display(),
+                        d.display()
+                    ),
+                    None => format!(
+                        "own-subpath {} (no cgroup.controllers); walk found nothing",
+                        own_candidate.display()
+                    ),
+                };
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("scope dir lookup: no valid cgroup2 scope directory: {tried}"),
+                ));
+            }
+        }
+    };
     let sup = scope_dir.join("supervisor");
     let sess = scope_dir.join("session");
     named("child cgroup mkdir", &sup, std::fs::create_dir(&sup))?;
@@ -1493,11 +1532,18 @@ mod tests {
         assert!(find_scope_dir_for_in("abc", root).is_none());
 
         // Foreign layout: the unit exists under an unknown slice —
-        // still found by name.
+        // still found by name. A cgroup2 cgroup has cgroup.controllers.
         let foreign = root.join("custom.slice");
         let target = foreign.join("hisn-abc.scope");
         std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("cgroup.controllers"), "").unwrap();
         assert_eq!(find_scope_dir_for_in("abc", root), Some(target));
+
+        // A directory that matches the name but isn't a cgroup2
+        // cgroup (no cgroup.controllers) is NOT returned.
+        let fake = root.join("hisn-fake.scope");
+        std::fs::create_dir_all(&fake).unwrap();
+        assert_eq!(find_scope_dir_for_in("fake", root), None);
 
         // Known layouts: found (primary, fallback app.slice and
         // session.slice).
@@ -1513,6 +1559,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let target = dir.join("hisn-abc.scope");
             std::fs::create_dir_all(&target).unwrap();
+            std::fs::write(target.join("cgroup.controllers"), "").unwrap();
             assert_eq!(
                 find_scope_dir_for_in("abc", root2),
                 Some(target),
@@ -1530,7 +1577,34 @@ mod tests {
         let layout = "user.slice/user-1000.slice/user@1000.service/app.slice/hisn-test-id.scope";
         let target = root.join(layout);
         std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("cgroup.controllers"), "").unwrap();
         assert_eq!(find_scope_dir_for_in("test-id", root), Some(target));
+    }
+
+    #[test]
+    fn scope_dir_for_own_subpath_missing_falls_through_to_walk() {
+        // When the own-subpath candidate doesn't have
+        // cgroup.controllers (not a cgroup2 cgroup), the walk
+        // still finds the scope by name.
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        // The walk finds this one.
+        let walk_target = root.join("walk.slice/hisn-fallback.scope");
+        std::fs::create_dir_all(&walk_target).unwrap();
+        std::fs::write(walk_target.join("cgroup.controllers"), "").unwrap();
+        assert_eq!(
+            find_scope_dir_for_in("fallback", root),
+            Some(walk_target)
+        );
+    }
+
+    #[test]
+    fn scope_dir_for_nothing_found_yields_none() {
+        // Neither the own-subpath nor the walk finds a valid cgroup2
+        // scope directory.
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        assert_eq!(find_scope_dir_for_in("nonexistent", root), None);
     }
 
     #[test]

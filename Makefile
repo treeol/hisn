@@ -28,7 +28,7 @@ PROBE_TARGET := $(shell rustc -vV | sed -n 's/^host: //p')
 PROBE_BIN := target/probe/$(PROBE_TARGET)/release/examples/leakprobe
 
 leaktest: build
-	@if [ -x tools/bin/cc ]; then export PATH="$(CURDIR)/tools/bin:$$PATH"; fi; RUSTFLAGS="-C target-feature=+crt-static" $(CARGO) build --release --example leakprobe --target $(PROBE_TARGET) --target-dir target/probe
+	@if [ -x tools/bin/cc ]; then export PATH="$(CURDIR)/tools/bin:$$PATH"; elif [ -x "$(HOME)/hisn-ci/tools/bin/cc" ]; then export PATH="$(HOME)/hisn-ci/tools/bin:$$PATH"; fi; RUSTFLAGS="-C target-feature=+crt-static" $(CARGO) build --release --example leakprobe --target $(PROBE_TARGET) --target-dir target/probe
 	PROBE=$(CURDIR)/$(PROBE_BIN) bash tests/leak/run.sh ./target/release/hisn
 
 # Leak suite with a log at docs/leaktest-host-YYYY-MM-DD.log. The first lines

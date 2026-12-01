@@ -37,7 +37,11 @@ SELF="$ROOT/scripts/host-verify-0.7.1.sh"
 sha256sum "$0"
 cd "$ROOT" || exit 1
 export PATH="$HOME/.cargo/bin:/usr/local/cargo/bin:$PATH"
-if [ -x "$ROOT/tools/bin/cc" ]; then export PATH="$ROOT/tools/bin:$PATH"; fi
+if [ -x "$ROOT/tools/bin/cc" ]; then
+  export PATH="$ROOT/tools/bin:$PATH"
+elif [ -x "$HOME/hisn-ci/tools/bin/cc" ]; then
+  export PATH="$HOME/hisn-ci/tools/bin:$PATH"
+fi
 HISN="$ROOT/target/release/hisn"
 # The installed release binary (if present) is used for the canary
 # to test alongside sessions started by an older hisn. A stale hisn

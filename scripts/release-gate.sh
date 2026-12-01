@@ -74,7 +74,11 @@ run_prune_prefix_check() {
 }
 
 cd "$(dirname "$0")/.." || exit 1
-if [ -x tools/bin/cc ]; then export PATH="$(pwd)/tools/bin:$PATH"; fi
+if [ -x tools/bin/cc ]; then
+  export PATH="$(pwd)/tools/bin:$PATH"
+elif [ -x "$HOME/hisn-ci/tools/bin/cc" ]; then
+  export PATH="$HOME/hisn-ci/tools/bin:$PATH"
+fi
 
 step() { printf 'release-gate: step %s: %s\n' "$1" "$2"; }
 ok()   { printf 'release-gate: OK %s\n' "$1"; }

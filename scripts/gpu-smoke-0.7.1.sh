@@ -227,7 +227,7 @@ if [ "$GPU" = 1 ]; then
   else
     for exp in $GPU_EXPECT; do
       mline=$(printf '%s\n' "$MI" | awk -v t="$exp" '$5 == t')
-      opts=$(printf '%s\n' "$mline" | cut -d' ' -f9)
+      opts=$(printf '%s\n' "$mline" | cut -d' ' -f6)
       case ",$opts," in
         *,ro,*) : ;;
         *) MI_OK=0; MI_MSG="NOT_RO:$exp:$opts" ;;

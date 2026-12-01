@@ -4509,7 +4509,10 @@ else
     # (manifest-aware) except the fail-closed cases, which still
     # run and must pass. Only a probe that starts and then
     # misbehaves is a FAIL.
-    LIM_PROBE_OUT=$(timeout 30 "$HISN" run --policy "$LIM_POL" --session-id "limprobe-$$" --memory 64M --detach 2>&1)
+    # The probe asks for every controller the block uses (memory,
+    # cpu, pids): a host that delegates only some (e.g. no cpu)
+    # must be detected here, not by the first real LIM start.
+    LIM_PROBE_OUT=$(timeout 30 "$HISN" run --policy "$LIM_POL" --session-id "limprobe-$$" --memory 64M --cpus 0.5 --pids 64 --detach 2>&1)
     LIM_PROBE_RC=$?
     # The probe's E_LIMITS_UNAVAILABLE error means the host cannot
     # delegate cgroups for limits sessions. The error text is in
@@ -4926,7 +4929,14 @@ for s in json.load(sys.stdin)["sessions"]:
           # and the scope is ACTIVE.
           limcrash_ctrl=0
           for i in 1 2 3 4 5; do
-            CANDIDATE=$(cat /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/hisn-limcrash-$$.scope/session/cgroup.procs 2>/dev/null | head -n 1)
+            # The cgroup path comes from the session's own
+            # limits.json, never from an assumed uid or layout.
+            LIMCRASH_SUB=$(python3 -c '
+import json, sys
+print(json.load(open(sys.argv[1] + "/limits.json")).get("cgroup_subpath", ""))
+' "$(session_dir limcrash-$$)" 2>/dev/null | head -n 1)
+            CANDIDATE=""
+            [ -n "$LIMCRASH_SUB" ] && CANDIDATE=$(cat "/sys/fs/cgroup/$LIMCRASH_SUB/cgroup.procs" 2>/dev/null | head -n 1)
             [ -n "$CANDIDATE" ] && kill -0 "$CANDIDATE" 2>/dev/null && { limcrash_ctrl=1; SLEEPER_HOST="$CANDIDATE"; break; }
             sleep 1
           done

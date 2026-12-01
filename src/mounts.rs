@@ -787,7 +787,7 @@ pub fn plan_with_sysfs(
     // plan error, never a bind.
     /// `SysfsBind` targets the planner will ever emit (exact, plus
     /// the per-node `renderD<digits>` grammar and the
-    /// `/sys/dev/char/<major>:<minor>/device` mapping).
+    /// `/sys/dev/char/<major>:<minor>/device/drm` mapping).
     fn is_gpu_sysfs_target(t: &Path) -> bool {
         let s = t.to_string_lossy();
         if matches!(
@@ -806,12 +806,12 @@ pub fn plan_with_sysfs(
             return true;
         }
         if s.strip_prefix("/sys/dev/char/")
-            .is_some_and(|rest| rest.ends_with("/device"))
+            .is_some_and(|rest| rest.ends_with("/device/drm"))
         {
             let dev = s
                 .strip_prefix("/sys/dev/char/")
                 .unwrap()
-                .strip_suffix("/device")
+                .strip_suffix("/device/drm")
                 .unwrap();
             if let Some((maj, min)) = dev.split_once(':') {
                 return maj.parse::<u32>().is_ok() && min.parse::<u32>().is_ok();
@@ -1848,8 +1848,8 @@ mod tests {
                 )),
             },
             crate::gpu::SysfsBind {
-                source: PathBuf::from("/sys/dev/char/226:0/device"),
-                target: PathBuf::from("/sys/dev/char/226:0/device"),
+                source: PathBuf::from("/sys/dev/char/226:0/device/drm"),
+                target: PathBuf::from("/sys/dev/char/226:0/device/drm"),
                 pci: None,
             },
             crate::gpu::SysfsBind {

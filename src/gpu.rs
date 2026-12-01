@@ -294,11 +294,11 @@ pub fn resolve_sysfs_binds_at(
             pci: Some(pci),
         });
         let dev = read_dev_file(&entry, node)?;
-        let dev_drm = sys.join(format!("dev/char/{dev}/device"));
+        let dev_drm = sys.join(format!("dev/char/{dev}/device/drm"));
         check_sysfs_dir("dev-char-exists", &dev_drm)?;
         out.push(SysfsBind {
             source: dev_drm,
-            target: PathBuf::from(format!("/sys/dev/char/{dev}/device")),
+            target: PathBuf::from(format!("/sys/dev/char/{dev}/device/drm")),
             pci: None,
         });
     }
@@ -833,7 +833,7 @@ mod tests {
         std::fs::create_dir_all(pci_b.join("drm/renderD129")).unwrap();
         std::fs::create_dir_all(sys.join("class/drm")).unwrap();
         // dev/char/226:0/device/drm exists for fallback dev math.
-        std::fs::create_dir_all(sys.join("dev/char/226:0/device")).unwrap();
+        std::fs::create_dir_all(sys.join("dev/char/226:0/device/drm")).unwrap();
         std::os::unix::fs::symlink(
             "../../devices/pci0000:00/0000:00:01.1/0000:01:00.0/drm/renderD128",
             sys.join("class/drm/renderD128"),
@@ -871,7 +871,7 @@ mod tests {
         );
         assert_eq!(
             binds[4].target,
-            std::path::Path::new("/sys/dev/char/226:0/device")
+            std::path::Path::new("/sys/dev/char/226:0/device/drm")
         );
         assert_eq!(
             binds[5].target,

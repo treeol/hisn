@@ -59,7 +59,9 @@ With `--json`, a failure of `run --detach`, `stop`, `seat`, `rootfs list`,
 status the plain command uses (125 for a hisn error). The codes are `E_RUN`,
 `E_START_FAILED`, `E_STOP...`, `E_SEAT`, `E_ROOTFS`, `E_LS`, `E_JOURNAL`,
 `E_CURSOR_RESET` and `E_CURSOR_GAP`, plus `E_LIMITS_UNAVAILABLE` (0.7.0 —
-a limits session that cannot be set up; exit 125, no session directory).
+a limits session that cannot be set up; exit 125, no session directory)
+and `E_GPU_UNAVAILABLE` (0.7.1 — a GPU session whose device checks fail;
+exit 125, no session directory; the message names the failed step).
 `hisn exec` has no `--json`; `inspect
 --json`, `list --json` and the other control-socket commands keep printing the
 raw `{"ok":false,...}` response on stdout. The linger warning at
@@ -256,20 +258,23 @@ hisn profile validate --json ./hisn.toml
   test: the 11 originals `detached-exec`, `journal-cursor`, `journal-unreadable`,
   `exec-stdin`, `seat-credential-stdin`, `network-none`, `network-host`,
   `network-open`, `rootfs`, `ssh-agent`, `services`, plus 0.6.7's
-  `journal-wait` and `caller-agent-socket` and 0.7.0's `session-limits`
-  (each appended after, order of the original 11 unchanged). When `available`
+  `journal-wait` and `caller-agent-socket`, 0.7.0's `session-limits` and
+  0.7.1's `gpu-rocm` (each appended after, order of the original 11 unchanged). When `available`
   is false, `reason` carries the detail from the same check `hisn check`
   runs (for example open mode on a kernel without the needed Landlock ABI).
   Features derived from the binary itself (`detached-exec`, `journal-*`,
   `exec-stdin`, `seat-credential-stdin`, `ssh-agent`, `services`,
-  `caller-agent-socket`, `session-limits`) report `available: true`:
+  `caller-agent-socket`, `session-limits`, `gpu-rocm`) report `available: true`:
   the code paths exist in this binary, but an older running supervisor may
   still refuse them (for example `detached-exec` needs protocol revision 4).
   `session-limits` is "implemented" in this binary, not "usable" here:
   `hisn check` never probes `systemd-run` (no side effects); a limits
   session start is the probe, failing with exit 125 `E_LIMITS_UNAVAILABLE`
   when the host cannot provide systemd-run / cgroup v2 delegation.
-  `protocol_revision` is what the supervisor speaks; `declared_protocol_version`
+  `gpu-rocm` is the same kind of static fact: a GPU session start is the
+  probe, failing with exit 125 `E_GPU_UNAVAILABLE` (steps `kfd-exists`,
+  `render-node-exists`, `kfd-access`, `render-node-access`) when the host
+  has no accessible ROCm devices. `protocol_revision` is what the supervisor speaks; `declared_protocol_version`
   is what existing commands declare (3, unchanged since 0.6.3).
 - `profile validate --json` (0.6.7) reports **all** post-parse errors in
   deterministic, dedup'd order (version, policy, every surface table,
@@ -355,7 +360,11 @@ or a host that loses power writes no record; the session then shows as
 (spec: memory/swap bytes, cpu_quota (µs per 100000 µs), pids, scope unit, placement path)
 and, when the watchers fire, `limits/oom` (`count` is the cumulative
 `oom_kill` total, `exec_id`, `attributed` — consumers must not sum
-records) and `limits/pids-max` records.
+records) and `limits/pids-max` records. A GPU-enabled session
+(0.7.1) also carries exactly one `gpu/attached` record
+(`vendor`, `nodes` — node names only, never paths) and a `gpu`
+field in `ls --json` (`{"vendor": "rocm", "nodes": [...]}`), null
+when GPU is off.
 
 ## Open mode
 

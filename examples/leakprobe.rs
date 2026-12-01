@@ -216,6 +216,14 @@ fn cmd_syscall(name: &str) -> String {
                 let c = b'x';
                 syscall_result(libc::ioctl(0, 0x5412, &c) as libc::c_long)
             }
+            // GPU (0.7.1): creating a device node must be
+            // refused inside a session (userns without devices).
+            "mknod" => syscall_result(libc::syscall(
+                libc::SYS_mknod,
+                c"/tmp/hisn-leakprobe-node".as_ptr(),
+                (libc::S_IFCHR | 0o666) as libc::c_uint,
+                0u32,
+            ) as libc::c_long),
             other => format!("UNKNOWN_SYSCALL {other}"),
         }
     }

@@ -1941,6 +1941,18 @@ fn summary_for(rec: &JournalRecord) -> String {
             d.get("step").and_then(|v| v.as_str()).unwrap_or("?"),
             d.get("detail").and_then(|v| v.as_str()).unwrap_or("")
         )),
+        "gpu/attached" => escape_terminal(&format!(
+            "{} nodes {}",
+            d.get("vendor").and_then(|v| v.as_str()).unwrap_or("?"),
+            match d.get("nodes") {
+                Some(serde_json::Value::Array(a)) => a
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","),
+                _ => "?".to_string(),
+            }
+        )),
         "limits/oom" => {
             // Block 3 records; summarised so they are never
             // "unrecognized" (plan 4). No debug formatting
@@ -3757,6 +3769,12 @@ mod tests {
                 json!({"kind":"marker","text":"checkpoint"}),
                 "marker",
                 "checkpoint",
+            ),
+            (
+                "gpu/attached",
+                json!({"vendor":"rocm","nodes":["renderD128"]}),
+                "gpu/attached",
+                "rocm nodes renderD128",
             ),
             (
                 "git-change",

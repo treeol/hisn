@@ -59,6 +59,12 @@ only when it is granted, and every grant ends with the session.
   [docs/CONTROL-PROTOCOL.md](docs/CONTROL-PROTOCOL.md). A service that drives
   hisn from outside should start with
   [docs/EXTERNAL-CALLERS.md](docs/EXTERNAL-CALLERS.md).
+- **Optional GPU passthrough (0.7.1).** `[gpu] enabled = true` in a profile
+  (or `--gpu` / `--gpu-node renderD128` on the CLI) exposes `/dev/kfd` and
+  `/dev/dri/renderD*` render nodes — never `card*` or the whole `/dev/dri`.
+  Fail-closed: any check failure exits 125 `E_GPU_UNAVAILABLE`. ROCm only
+  in 0.7.1; ROCm userspace comes from the rootfs or a read-only mount.
+  See [docs/adr/0025-gpu-passthrough.md](docs/adr/0025-gpu-passthrough.md).
 
 ## Architecture
 
@@ -83,7 +89,7 @@ flowchart LR
 - Session directory and metadata: `src/session.rs`, `src/sessionmeta.rs`, `src/registry.rs` (names).
 - `stop` command and idle expiry: `src/lifecycle.rs` (with the supervisor).
 - Workspace and journal: `src/workspace.rs`, `src/journal.rs`; git change report: `src/gitreport.rs`.
-- Sandbox: `src/init.rs`, `src/rootfs.rs`, `src/mounts.rs`, `src/seccomp.rs`, `src/landlock.rs`, `src/env.rs`, `src/exec.rs`.
+- Sandbox: `src/init.rs`, `src/rootfs.rs`, `src/mounts.rs`, `src/seccomp.rs`, `src/landlock.rs`, `src/env.rs`, `src/exec.rs`, and GPU devices `src/gpu.rs`.
 - Policy and profiles: `src/policy.rs`, `src/profile.rs`; rootfs store: `src/rootfs_store.rs`, `src/rootfs_import.rs`.
 - Secrets plumbing (SSH agent proxy, services): `src/services.rs`, `src/ssh_agent.rs`.
 - The remaining modules are not the Architecture story: `src/alias.rs`,

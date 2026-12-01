@@ -7,6 +7,27 @@ All notable changes to hisn are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-01
+
+Opt-in ROCm GPU passthrough (ADR 0025): `[gpu]` profile section or
+`--gpu` / `--gpu-node renderD128` (CLI wins). Only `/dev/kfd` and
+`/dev/dri/renderD*` are bound (never `card*`, never the whole
+`/dev/dri`; no new capabilities, `no_new_privs` unchanged).
+Fail-closed with exit 125 `E_GPU_UNAVAILABLE` naming the failed
+check (kfd-exists, render-node-exists, kfd-access,
+render-node-access) — no session directory on failure. Only
+`vendor = "rocm"` is accepted. One `gpu/attached` journal record
+(vendor + node names); `ls --json` gains a `gpu` field (null when
+off); `hisn capabilities --json` appends `gpu-rocm` as feature #15.
+ROCm userspace comes from the rootfs/a ro mount, not from hisn.
+The control wire is unchanged (`PROTOCOL_REVISION` 4).
+
+Known limitations carried from 0.7.0 (not fixed): the fixed 30 s
+limits-start deadline and the unbounded `systemctl` cleanup calls;
+the `--ready-fd` EOF leak is documented, not fixed. New: no
+`/sys` topology view inside the sandbox, `/dev/kfd` is host-wide,
+GPU VRAM is not bounded by the cgroup memory limit.
+
 ## [0.7.0] - 2026-11-29
 
 Session limits (cgroup v2) — optional per-session resource limits

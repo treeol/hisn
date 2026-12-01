@@ -1504,12 +1504,13 @@ fn json_errors(json: bool, code: &str, r: Result<ExitCode>) -> Result<ExitCode> 
             // failures prefixed with "error ", so the prefix
             // check must tolerate it. Also, error messages carry
             // the code immediately after that prefix.
-            let code = if msg
-                .strip_prefix("error ")
-                .unwrap_or(&msg)
-                .starts_with("E_LIMITS_UNAVAILABLE")
-            {
+            let body = msg.strip_prefix("error ").unwrap_or(&msg);
+            let code = if body.starts_with("E_LIMITS_UNAVAILABLE") {
                 "E_LIMITS_UNAVAILABLE"
+            } else if body.starts_with("E_GPU_UNAVAILABLE") {
+                // 0.7.1: same pattern as limits — a GPU refusal
+                // names E_GPU_UNAVAILABLE in the error object.
+                "E_GPU_UNAVAILABLE"
             } else {
                 code
             };
@@ -1760,6 +1761,34 @@ mod ls_tests {
         assert_eq!(
             format!("{:?}", ok.unwrap()),
             format!("{:?}", ExitCode::from(7))
+        );
+    }
+
+    #[test]
+    fn json_error_names_gpu_unavailable() {
+        use std::process::ExitCode;
+        // 0.7.1: a GPU refusal keeps E_GPU_UNAVAILABLE in the
+        // error object (same pattern as limits), exit 125.
+        let ok = super::json_errors(
+            true,
+            "E_RUN",
+            Err(anyhow::anyhow!(
+                "E_GPU_UNAVAILABLE: kfd-access /dev/kfd: Permission denied"
+            )),
+        );
+        assert_eq!(
+            format!("{:?}", ok.unwrap()),
+            format!("{:?}", ExitCode::from(125))
+        );
+        // The launcher "error " prefix form is also mapped.
+        let ok = super::json_errors(
+            true,
+            "E_RUN",
+            Err(anyhow::anyhow!("error E_GPU_UNAVAILABLE: kfd-exists")),
+        );
+        assert_eq!(
+            format!("{:?}", ok.unwrap()),
+            format!("{:?}", ExitCode::from(125))
         );
     }
 

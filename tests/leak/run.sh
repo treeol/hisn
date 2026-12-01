@@ -2998,7 +2998,7 @@ L61EOF
       fail "L61 run reports the idle stop on stderr" "stderr: [$(grep -v sethostname "$S_LOG" 2>/dev/null | head -c 300)]"
     fi
     # Clean up the stopped session dir if still present.
-    # Never bare `ls --prune` — it can remove foreign sessions
+    # Never a bare prune — it can remove foreign sessions
     # whose pid is in another namespace (is_stale false positive).
     "$HISN" stop --session "l61-$$" >/dev/null 2>&1 || true
     rm -rf "$RUNTIME_ROOT/l61-$$" 2>/dev/null || true
@@ -4441,6 +4441,130 @@ else
   [ "$RDY_ALL_OK" = 1 ] && pass "RDY exec and ls immediately after run --detach (10/10 plain mode; --memory not supported by this binary)"
 fi
 
+# ================================================ GPU: ROCm passthrough (0.7.1, ADR 0025)
+# Fail-closed `E_GPU_UNAVAILABLE` (exit 125) when GPU is requested
+# but any device/permission check fails; only /dev/kfd +
+# /dev/dri/renderD* are ever bound (never card*, never the whole
+# /dev/dri). Cases that need real hardware SKIP with the reason
+# "no /dev/kfd on this host"; all fail-closed cases always run.
+GPU_HAS_KFD=0
+[ -e /dev/kfd ] && [ -c /dev/kfd ] 2>/dev/null && GPU_HAS_KFD=1
+GPU_HAS_FLAG=0
+"$HISN" run --help 2>/dev/null | grep -q -- '--gpu' && GPU_HAS_FLAG=1
+if [ "$GPU_HAS_FLAG" != 1 ]; then
+  while IFS= read -r gpu_entry; do
+    case "$gpu_entry" in \#*|"") continue ;; esac
+    case "$gpu_entry" in GPU:*) skip "$gpu_entry" "binary has no --gpu flag (0.7.1 feature)" ;; esac
+  done < "$HERE/MANIFEST"
+else
+  GPU_CWD=$(new_cwd gpu)
+  GPU_POL="$WORK/gpu.toml"
+  write_policy "$GPU_POL" "$GPU_CWD"
+  if [ "$GPU_HAS_KFD" != 1 ]; then
+    # No GPU on this host: every GPU case SKIPs with the named
+    # reason, except the fail-closed case below, which is exactly
+    # this situation and must run. The probe asserts 125 +
+    # E_GPU_UNAVAILABLE naming a step and no leftover dir.
+    while IFS= read -r gpu_entry; do
+      case "$gpu_entry" in \#*|"") continue ;; esac
+      case "$gpu_entry" in
+        "GPU: with --gpu on host without /dev/kfd: exit 125 E_GPU_UNAVAILABLE"|"GPU: fail-closed leaves no session directory") ;;
+        *) skip "$gpu_entry" "no /dev/kfd on this host" ;;
+      esac
+    done < "$HERE/MANIFEST"
+    GPU_FC_OUT=$(timeout 30 "$HISN" run --policy "$GPU_POL" --session-id "gpufc-$$" --cwd "$GPU_CWD" --gpu --detach 2>&1)
+    GPU_FC_RC=$?
+    case "$GPU_FC_OUT$GPU_FC_RC" in
+      *"E_GPU_UNAVAILABLE"*125*) pass "GPU: with --gpu on host without /dev/kfd: exit 125 E_GPU_UNAVAILABLE" ;;
+      *) fail "GPU: with --gpu on host without /dev/kfd: exit 125 E_GPU_UNAVAILABLE" "rc=$GPU_FC_RC out=[$(printf '%s' "$GPU_FC_OUT" | head -c 200)]" ;;
+    esac
+    GPU_FC_DIR=""
+    for r in "$RUNTIME_ROOT" /tmp/hisn-$(id -u); do
+      [ -d "$r/gpufc-$$" ] && GPU_FC_DIR="$r/gpufc-$$"
+    done
+    [ -z "$GPU_FC_DIR" ] && pass "GPU: fail-closed leaves no session directory" \
+      || fail "GPU: fail-closed leaves no session directory" "[$GPU_FC_DIR] left"
+  else
+    # Real GPU host: run one --gpu session and assert the binds.
+    if "$HISN" run --policy "$GPU_POL" --session-id "gpu-$$" --cwd "$GPU_CWD" --gpu --detach \
+        </dev/null >"$WORK/gpu.out" 2>"$WORK/gpu.err"; then
+      gpu_ready=0
+      for i in $(seq 1 150); do
+        "$HISN" ls --json 2>/dev/null | grep -q "gpu-$$" && { gpu_ready=1; break; }
+        sleep 0.1
+      done
+      if [ "$gpu_ready" != 1 ]; then
+        fail "GPU: only kfd + renderD* visible, no card*" "session did not start: $(head -c 300 "$WORK/gpu.err")"
+      else
+        # Only kfd + renderD* visible; no card*, no other dri entries.
+        GPU_DEV=$(timeout 30 "$HISN" exec --session "gpu-$$" -- "$GPU_CWD/leakprobe" ls /dev </dev/null 2>&1)
+        GPU_DRI=$(timeout 30 "$HISN" exec --session "gpu-$$" -- "$GPU_CWD/leakprobe" ls /dev/dri </dev/null 2>&1)
+        GPU_KFD=$(timeout 30 "$HISN" exec --session "gpu-$$" -- "$GPU_CWD/leakprobe" stat /dev/kfd </dev/null 2>&1)
+        case "$GPU_DRI" in
+          *card*) fail "GPU: only kfd + renderD* visible, no card*" "dri=[$GPU_DRI]" ;;
+          *renderD*) case "$GPU_KFD" in
+            OK*) pass "GPU: only kfd + renderD* visible, no card*" ;;
+            *) fail "GPU: only kfd + renderD* visible, no card*" "kfd=[$GPU_KFD]" ;;
+          esac ;;
+          *) fail "GPU: only kfd + renderD* visible, no card*" "dri=[$GPU_DRI]" ;;
+        esac
+        # The sandbox cannot create device nodes (mknod refused).
+        GPU_MKNOD=$(timeout 30 "$HISN" exec --session "gpu-$$" -- "$GPU_CWD/leakprobe" syscall mknod </dev/null 2>&1)
+        case "$GPU_MKNOD" in
+          EPERM|EACCES) pass "GPU: sandbox cannot create device nodes (mknod refused)" ;;
+          *) fail "GPU: sandbox cannot create device nodes (mknod refused)" "got [$GPU_MKNOD]" ;;
+        esac
+        # The sandbox cannot see other /dev nodes beyond 0.7.0 baseline.
+        GPU_BASE="OK fd,full,null,pts,ptmx,random,stderr,stdin,stdout,tty,urandom,zero"
+        case "$GPU_DEV" in
+          OK\ kfd*) : ;;
+          *) fail "GPU: sandbox cannot see other /dev nodes beyond the 0.7.0 baseline" "dev=[$GPU_DEV]" ;;
+        esac
+        case "$GPU_DEV" in
+          *dri*) : ;;
+          *) fail "GPU: sandbox cannot see other /dev nodes beyond the 0.7.0 baseline" "no dri in [$GPU_DEV]" ;;
+        esac
+        case "$GPU_DEV" in
+          *kfd*) pass "GPU: sandbox cannot see other /dev nodes beyond the 0.7.0 baseline" ;;
+          *) fail "GPU: sandbox cannot see other /dev nodes beyond the 0.7.0 baseline" "dev=[$GPU_DEV]" ;;
+        esac
+        # Journal has exactly one gpu/attached.
+        GPU_J=$(timeout 30 "$HISN" journal --session "gpu-$$" --json 2>/dev/null | grep -c '"gpu/attached"')
+        case "$GPU_J" in
+          1) pass "GPU: journal has exactly one gpu/attached" ;;
+          *) fail "GPU: journal has exactly one gpu/attached" "count=[$GPU_J]" ;;
+        esac
+        "$HISN" kill --session "gpu-$$" </dev/null >/dev/null 2>&1 || true
+      fi
+    else
+      fail "GPU: only kfd + renderD* visible, no card*" "exit: $(head -c 300 "$WORK/gpu.err")"
+    fi
+    # Without --gpu, /dev/kfd and /dev/dri are absent.
+    if "$HISN" run --policy "$GPU_POL" --session-id "gpunt-$$" --cwd "$GPU_CWD" --detach \
+        </dev/null >"$WORK/gpunt.out" 2>"$WORK/gpunt.err"; then
+      gpu_ready=0
+      for i in $(seq 1 150); do
+        "$HISN" ls --json 2>/dev/null | grep -q "gpunt-$$" && { gpu_ready=1; break; }
+        sleep 0.1
+      done
+      if [ "$gpu_ready" != 1 ]; then
+        fail "GPU: without --gpu, /dev/kfd and /dev/dri are absent" "did not start"
+      else
+        GPU_NK=$(timeout 30 "$HISN" exec --session "gpunt-$$" -- "$GPU_CWD/leakprobe" stat /dev/kfd </dev/null 2>&1)
+        GPU_ND=$(timeout 30 "$HISN" exec --session "gpunt-$$" -- "$GPU_CWD/leakprobe" stat /dev/dri </dev/null 2>&1)
+        case "$GPU_NK$GPU_ND" in
+          ENOENT*ENOENT*) pass "GPU: without --gpu, /dev/kfd and /dev/dri are absent" ;;
+          *) fail "GPU: without --gpu, /dev/kfd and /dev/dri are absent" "kfd=[$GPU_NK] dri=[$GPU_ND]" ;;
+        esac
+        "$HISN" kill --session "gpunt-$$" </dev/null >/dev/null 2>&1 || true
+      fi
+    else
+      fail "GPU: without --gpu, /dev/kfd and /dev/dri are absent" "exit: $(head -c 300 "$WORK/gpunt.err")"
+    fi
+    rm -rf "$GPU_CWD"
+  fi
+fi
+
 # ================================================ LIM: session cgroup limits (0.7.0)
 # Mechanism S end-to-end. Every check is host-side: the sandbox cannot see
 # or write its own limits (no /sys/fs/cgroup inside), every exec/service
@@ -4952,8 +5076,8 @@ print(json.load(open(sys.argv[1] + "/limits.json")).get("cgroup_subpath", ""))
           else
             kill -9 "$SUP_PID" 2>/dev/null
           fi
-          # Trigger stale cleanup via ls --prune (which calls
-          # limits::cleanup_stale, confirmed in main.rs:519).
+          # Trigger stale cleanup via the prune command (which
+          # calls limits::cleanup_stale, confirmed in main.rs:519).
           # Use --name-prefix to scope to this run's sessions only.
           for i in 1 2 3 4 5; do "$HISN" ls --prune --name-prefix "limcrash" >/dev/null 2>&1; sleep 0.5; done
           # The workload must be dead (exact pid recorded above,

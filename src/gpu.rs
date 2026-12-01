@@ -110,10 +110,7 @@ fn dedupe(v: &[String]) -> Vec<String> {
 /// A sandbox `/dev` device name as bound by the GPU passthrough:
 /// `kfd` or `dri/renderD<digits>`.
 pub fn is_gpu_device_name(name: &str) -> bool {
-    match name.strip_prefix("dri/") {
-        Some(rest) => is_valid_render_node(rest),
-        None => false,
-    }
+    name == "kfd" || name.strip_prefix("dri/").is_some_and(is_valid_render_node)
 }
 
 /// A render node name must be exactly `renderD` + digits, so no
@@ -525,6 +522,7 @@ mod tests {
             render_nodes: Some(vec!["renderD99999".into()]),
         };
         let Some(d) = fake_dev(true, &[], 0o000) else {
+            eprintln!("SKIP check_order_missing_node_beats_kfd_access: mknod unavailable");
             return;
         };
         let e = check_gpu_devices_at(&req, d.path())
@@ -540,16 +538,18 @@ mod tests {
             vendor: "rocm".into(),
             render_nodes: Some(vec!["renderD128".into()]),
         };
+        // As root, access(2) succeeds on mode 000 — skip.
+        if rustix::process::getuid().as_raw() == 0 {
+            return;
+        }
         let Some(d) = fake_dev(true, &["renderD128"], 0o000) else {
+            eprintln!("SKIP check_order_kfd_access_fires_after_existence: mknod unavailable");
             return;
         };
         let e = check_gpu_devices_at(&req, d.path())
             .unwrap_err()
             .to_string();
-        assert!(
-            e.contains("kfd-access") || e.contains("render-node-access"),
-            "{e}"
-        );
+        assert!(e.contains("kfd-access"), "{e}");
     }
 
     #[test]
@@ -559,6 +559,7 @@ mod tests {
             render_nodes: Some(vec!["renderD128".into()]),
         };
         let Some(d) = fake_dev(true, &["renderD128"], 0o666) else {
+            eprintln!("SKIP check_ok_returns_device_list: mknod unavailable");
             return;
         };
         let devs = check_gpu_devices_at(&req, d.path()).unwrap();
@@ -572,6 +573,7 @@ mod tests {
             render_nodes: Some(vec!["renderD99999".into()]),
         };
         let Some(d) = fake_dev(true, &["renderD128"], 0o666) else {
+            eprintln!("SKIP check_named_absent_node_is_an_error: mknod unavailable");
             return;
         };
         let e = check_gpu_devices_at(&req, d.path())

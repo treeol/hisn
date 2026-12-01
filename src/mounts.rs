@@ -788,8 +788,7 @@ pub fn plan(
     // The planner enforces the invariant itself (defence in
     // depth): any other name is a plan error, never a bind.
     for name in gpu_devices {
-        let ok = name == GPU_KFD || crate::gpu::is_gpu_device_name(name);
-        if !ok {
+        if !crate::gpu::is_gpu_device_name(name) {
             return Err(PlanError::GpuDevice { name: name.clone() });
         }
         let t = Path::new("/dev").join(name);

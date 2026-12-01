@@ -246,3 +246,5 @@ GPU: only kfd + renderD* visible, no card*
 GPU: sandbox cannot create device nodes (mknod refused)
 GPU: sandbox cannot see other /dev nodes beyond the 0.7.0 baseline
 GPU: journal has exactly one gpu/attached
+GPU: without --gpu these sysfs paths are absent
+GPU: with --gpu sysfs is read-only and narrow

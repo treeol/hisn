@@ -4566,7 +4566,58 @@ else
       fail "GPU: without --gpu, /dev/kfd and /dev/dri are absent" "exit: $(head -c 300 "$WORK/gpunt.err")"
     fi
     rm -rf "$GPU_CWD"
+    # Block 3 (verdict b): with --gpu, sysfs is present and ro.
+    GPU_CWD3=$(new_cwd gpu3)
+    GPU_POL3="$WORK/gpu3.toml"
+    write_policy "$GPU_POL3" "$GPU_CWD3"
+    if "$HISN" run --policy "$GPU_POL3" --session-id "gpu3-$$" --cwd "$GPU_CWD3" --gpu --detach </dev/null >"$WORK/gpu3.out" 2>"$WORK/gpu3.err"; then
+      gpu_ready=0
+      for i in $(seq 1 150); do
+        "$HISN" ls --json 2>/dev/null | grep -q "gpu3-$$" && { gpu_ready=1; break; }
+        sleep 0.1
+      done
+      if [ "$gpu_ready" != 1 ]; then
+        fail "GPU: with --gpu sysfs is read-only and narrow" "did not start"
+      else
+        GPU_T=$(timeout 30 "$HISN" exec --session "gpu3-$$" -- "$GPU_CWD3/leakprobe" ls /sys/class/kfd/kfd/topology </dev/null 2>&1)
+        GPU_W=$(timeout 30 "$HISN" exec --session "gpu3-$$" -- "$GPU_CWD3/leakprobe" write /sys/class/kfd/kfd/topology/nodes </dev/null 2>&1)
+        GPU_D=$(timeout 30 "$HISN" exec --session "gpu3-$$" -- "$GPU_CWD3/leakprobe" ls /sys/class/drm </dev/null 2>&1)
+        case "$GPU_T" in OK*) : ;; *) fail "GPU: with --gpu sysfs is read-only and narrow" "topology=[$GPU_T]" ;; esac
+        case "$GPU_W" in EROFS*|EACCES*|EPERM*) : ;; *) fail "GPU: with --gpu sysfs is read-only and narrow" "write got [$GPU_W]" ;; esac
+        case "$GPU_D" in *card*) fail "GPU: with --gpu sysfs is read-only and narrow" "drm=[$GPU_D] has card" ;; *renderD*) pass "GPU: with --gpu sysfs is read-only and narrow" ;; *) fail "GPU: with --gpu sysfs is read-only and narrow" "drm=[$GPU_D]" ;; esac
+        "$HISN" kill --session "gpu3-$$" </dev/null >/dev/null 2>&1 || true
+      fi
+    else
+      fail "GPU: with --gpu sysfs is read-only and narrow" "exit: $(head -c 300 "$WORK/gpu3.err")"
+    fi
+    rm -rf "$GPU_CWD3"
   fi
+  # Block 3: no-GPU session has no sysfs at all.
+  GPU_CWD2=$(new_cwd gpunt2)
+  GPU_POL2="$WORK/gpu2.toml"
+  write_policy "$GPU_POL2" "$GPU_CWD2"
+  if "$HISN" run --policy "$GPU_POL2" --session-id "gpunt2-$$" --cwd "$GPU_CWD2" --detach </dev/null >"$WORK/gpunt2.out" 2>"$WORK/gpunt2.err"; then
+    gpu_ready=0
+    for i in $(seq 1 150); do
+      "$HISN" ls --json 2>/dev/null | grep -q "gpunt2-$$" && { gpu_ready=1; break; }
+      sleep 0.1
+    done
+    if [ "$gpu_ready" != 1 ]; then
+      fail "GPU: without --gpu these sysfs paths are absent" "did not start"
+    else
+      GPU_S=$(timeout 30 "$HISN" exec --session "gpunt2-$$" -- "$GPU_CWD2/leakprobe" stat /sys </dev/null 2>&1)
+      GPU_SK=$(timeout 30 "$HISN" exec --session "gpunt2-$$" -- "$GPU_CWD2/leakprobe" stat /sys/class/kfd </dev/null 2>&1)
+      GPU_SD=$(timeout 30 "$HISN" exec --session "gpunt2-$$" -- "$GPU_CWD2/leakprobe" ls /sys </dev/null 2>&1)
+      case "$GPU_S$GPU_SK" in
+        ENOENT*ENOENT*) pass "GPU: without --gpu these sysfs paths are absent" ;;
+        *) fail "GPU: without --gpu these sysfs paths are absent" "sys=[$GPU_S] kfd=[$GPU_SK]" ;;
+      esac
+      "$HISN" kill --session "gpunt2-$$" </dev/null >/dev/null 2>&1 || true
+    fi
+  else
+    fail "GPU: without --gpu these sysfs paths are absent" "exit: $(head -c 300 "$WORK/gpunt2.err")"
+  fi
+  rm -rf "$GPU_CWD2"
 fi
 
 # ================================================ LIM: session cgroup limits (0.7.0)

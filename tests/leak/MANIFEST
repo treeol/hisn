@@ -248,4 +248,4 @@ GPU: sandbox cannot see other /dev nodes beyond the 0.7.0 baseline
 GPU: journal has exactly one gpu/attached
 GPU: without --gpu these sysfs paths are absent
 GPU: with --gpu sysfs is read-only and narrow
-GPU: write under bound device/drm subtree fails EROFS/EACCES
+GPU: GPU sysfs binds appear in mountinfo with ro and match the planner list

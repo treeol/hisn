@@ -229,6 +229,17 @@ pub struct SysfsBind {
 /// less than the full tree is still correct — it never invents
 /// GPUs it cannot see.
 ///
+/// If a required path is missing the session does not start
+/// (`E_GPU_UNAVAILABLE`, see the fail-closed list above). The
+/// read-only proof is a mount-flag proof, not a write-probe
+/// proof: writing a *directory* under the bind gives `EISDIR`,
+/// and writing a root-owned sysfs attribute gives `EACCES` even
+/// on a writable mount, so a write verdict would lie. The leak
+/// suite and the smoke script instead assert that every GPU
+/// sysfs bind appears in `/proc/self/mountinfo` with `ro` in
+/// its per-mount options, and that the list of GPU sysfs mounts
+/// does not differ from the planner's list.
+///
 /// The `device/drm` bind carries the `<pci>/drm` subtree
 /// (`card*`, `controlD*`, connector/EDID attributes); reads are
 /// read-only and no `/dev/dri/card*` device node is ever bound

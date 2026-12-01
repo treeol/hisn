@@ -4578,29 +4578,46 @@ else
       done
       if [ "$gpu_ready" != 1 ]; then
         fail "GPU: with --gpu sysfs is read-only and narrow" "did not start"
-        fail "GPU: write under bound device/drm subtree fails EROFS/EACCES" "did not start"
+        fail "GPU: GPU sysfs binds appear in mountinfo with ro and match the planner list" "did not start"
       else
         GPU_T=$(timeout 30 "$HISN" exec --session "gpu3-$$" -- "$GPU_CWD3/leakprobe" ls /sys/class/kfd/kfd/topology </dev/null 2>&1)
-        GPU_W=$(timeout 30 "$HISN" exec --session "gpu3-$$" -- "$GPU_CWD3/leakprobe" write /sys/class/kfd/kfd/topology/nodes </dev/null 2>&1)
         GPU_D=$(timeout 30 "$HISN" exec --session "gpu3-$$" -- "$GPU_CWD3/leakprobe" ls /sys/class/drm </dev/null 2>&1)
         GPU_DRM=$(timeout 30 "$HISN" exec --session "gpu3-$$" -- "$GPU_CWD3/leakprobe" ls /sys/dev/char/226:128/device/drm </dev/null 2>&1)
-        GPU_DRMW=$(timeout 30 "$HISN" exec --session "gpu3-$$" -- "$GPU_CWD3/leakprobe" write /sys/dev/char/226:128/device/drm/card1 </dev/null 2>&1)
-        GPU_DRMW2=$(timeout 30 "$HISN" exec --session "gpu3-$$" -- "$GPU_CWD3/leakprobe" write "/sys/dev/char/226:128/device/drm/renderD128/uevent" </dev/null 2>&1)
         case "$GPU_T" in OK*) : ;; *) fail "GPU: with --gpu sysfs is read-only and narrow" "topology=[$GPU_T]" ;; esac
-        case "$GPU_W" in EROFS*|EACCES*|EPERM*) : ;; *) fail "GPU: with --gpu sysfs is read-only and narrow" "write got [$GPU_W]" ;; esac
         case "$GPU_D" in *card*) fail "GPU: with --gpu sysfs is read-only and narrow" "drm=[$GPU_D] has card" ;; *renderD*) pass "GPU: with --gpu sysfs is read-only and narrow" ;; *) fail "GPU: with --gpu sysfs is read-only and narrow" "drm=[$GPU_D]" ;; esac
-        # The bound device/drm subtree is read-only: writes under
-        # it must fail (EROFS before the file lookup at create).
-        case "$GPU_DRM" in OK*renderD*) : ;; *) fail "GPU: write under bound device/drm subtree fails EROFS/EACCES" "drm=[$GPU_DRM]" ;; esac
-        case "$GPU_DRMW$GPU_DRMW2" in
-          EROFS*|EACCES*|EPERM*) pass "GPU: write under bound device/drm subtree fails EROFS/EACCES" ;;
-          *) fail "GPU: write under bound device/drm subtree fails EROFS/EACCES" "write card1=[$GPU_DRMW] uevent=[$GPU_DRMW2]" ;;
-        esac
+        # Mount-flag proof (the old write probe was invalid:
+        # EISDIR on directories and EACCES on root-owned attributes
+        # also happen on a writable mount). Every GPU sysfs bind
+        # must appear in /proc/self/mountinfo with "ro" in the
+        # per-mount options; the list of GPU sysfs mounts must
+        # equal the planner's list exactly (no extra bind, no
+        # missing bind). Writes are never used as proof.
+        GPU_MI=$(timeout 30 "$HISN" exec --session "gpu3-$$" -- "$GPU_CWD3/leakprobe" mountinfo </dev/null 2>&1)
+        GPU_EXPECT="/sys/class/drm/renderD128 /sys/class/kfd/kfd/topology /sys/dev/char/226:128/device/drm /sys/devices/system/cpu /sys/devices/system/node /sys/devices/virtual/kfd/kfd/topology /sys/module/amdgpu/initstate"
+        GPU_SORTED_EXPECT=$(printf '%s\n' $GPU_EXPECT | sort)
+        GPU_SORTED_GOT=$(printf '%s\n' "$GPU_MI" | awk '$5 ~ /^\/sys\// {print $5}' | sort -u)
+        GPU_MI_OK=1; GPU_MI_MSG=""
+        if [ "$GPU_SORTED_GOT" != "$GPU_SORTED_EXPECT" ]; then
+          GPU_MI_OK=0; GPU_MI_MSG="got=[$GPU_SORTED_GOT] expect=[$GPU_SORTED_EXPECT]"
+        else
+          for exp in $GPU_EXPECT; do
+            mline=$(printf '%s\n' "$GPU_MI" | grep " $exp " || true)
+            case "$mline" in
+              *",ro,"*|*",ro "*) : ;;
+              *) GPU_MI_OK=0; GPU_MI_MSG="NOT_RO:$exp:$mline" ;;
+            esac
+          done
+        fi
+        if [ "$GPU_MI_OK" = 1 ]; then
+          pass "GPU: GPU sysfs binds appear in mountinfo with ro and match the planner list"
+        else
+          fail "GPU: GPU sysfs binds appear in mountinfo with ro and match the planner list" "$GPU_MI_MSG"
+        fi
         "$HISN" kill --session "gpu3-$$" </dev/null >/dev/null 2>&1 || true
       fi
     else
       fail "GPU: with --gpu sysfs is read-only and narrow" "exit: $(head -c 300 "$WORK/gpu3.err")"
-      fail "GPU: write under bound device/drm subtree fails EROFS/EACCES" "did not start"
+      fail "GPU: GPU sysfs binds appear in mountinfo with ro and match the planner list" "did not start"
     fi
     rm -rf "$GPU_CWD3"
   fi

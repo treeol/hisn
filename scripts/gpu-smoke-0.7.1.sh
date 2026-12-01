@@ -192,11 +192,12 @@ else
   fi
 fi
 
-# Read-only sysfs: a write under the bound device/drm subtree
-# must fail (EROFS/EACCES). Only the write is asserted; the
-# device/drm bind itself is <pci>/drm by kernel construction.
-# Probe staging must happen before this check (the write probe
-# runs inside the session).
+# Read-only sysfs: mount-flag proof (a write probe is invalid:
+# EISDIR on directories, EACCES on root-owned attributes, even
+# on a writable mount). Every GPU sysfs bind must appear in
+# /proc/self/mountinfo with "ro" in its per-mount options, and
+# the list of GPU sysfs mounts must match the planner's list.
+# Probe staging first (mountinfo is read inside the session).
 render_nodes=$(hisn_exec sh -c 'ls /dev/dri 2>/dev/null | grep -E "^renderD[0-9]+$" || true'; printf '%s' "$HISN_OUT")
 PROBE_IN_CWD="$CWD/$PROBE_BASENAME"
 PROBE_BASENAME_IN_CWD="$PROBE_IN_CWD"
@@ -207,28 +208,34 @@ else
 fi
 
 if [ "$GPU" = 1 ]; then
-  hisn_exec sh -c 'ls /sys/dev/char 2>/dev/null | grep -q "^226:" && echo devchar || echo nodevchar'
-  if [ "$HISN_RC" = 0 ] && [ "$HISN_OUT" = devchar ]; then
-    hisn_exec sh -c 'ls /sys/dev/char/226:128/device/drm >/dev/null 2>&1 && echo drmpresent || echo nodrm'
-    if [ "$HISN_RC" = 0 ] && [ "$HISN_OUT" = drmpresent ]; then
-      hisn_exec sh -c 'ls /sys/dev/char/226:128/device/drm/renderD128/uevent >/dev/null 2>&1 && echo ueventpresent || echo nouevent'
-      if [ "$HISN_RC" = 0 ] && [ "$HISN_OUT" = ueventpresent ]; then
-        hisn_exec "$PROBE_BASENAME_IN_CWD" write /sys/dev/char/226:128/device/drm/renderD128/uevent
-        case "$HISN_OUT" in
-          EROFS*|EACCES*|EPERM*) ok "write under bound device/drm subtree fails EROFS/EACCES" ;;
-          *) bad "write under bound device/drm subtree fails EROFS/EACCES" "[$HISN_OUT]" ;;
-        esac
-      else
-        skp "write under bound device/drm subtree fails EROFS/EACCES" "no uevent file under device/drm/renderD128 in sandbox"
-      fi
-    else
-      skp "write under bound device/drm subtree fails EROFS/EACCES" "no device/drm in sandbox"
-    fi
+  hisn_exec "$PROBE_BASENAME_IN_CWD" mountinfo
+  MI="$HISN_OUT"
+  GPU_EXPECT="/sys/class/drm/renderD128 /sys/class/kfd/kfd/topology /sys/dev/char/226:128/device/drm /sys/devices/system/cpu /sys/devices/system/node /sys/devices/virtual/kfd/kfd/topology /sys/module/amdgpu/initstate"
+  SORTED_EXPECT=$(printf '%s\n' $GPU_EXPECT | sort)
+  SORTED_GOT=$(printf '%s\n' "$MI" | awk '$5 ~ /^\/sys\// {print $5}' | sort -u)
+  MI_OK=1; MI_MSG=""
+  if [ "$SORTED_GOT" != "$SORTED_EXPECT" ]; then
+    MI_OK=0; MI_MSG="got=[$SORTED_GOT] expect=[$SORTED_EXPECT]"
   else
-    skp "write under bound device/drm subtree fails EROFS/EACCES" "no /sys/dev/char in sandbox"
+    for exp in $GPU_EXPECT; do
+      mline=$(printf '%s\n' "$MI" | grep " $exp " || true)
+      case "$mline" in
+        *",ro,"*|*",ro "*) : ;;
+        *) MI_OK=0; MI_MSG="NOT_RO:$exp:$mline" ;;
+      esac
+    done
+  fi
+  for exp in $GPU_EXPECT; do
+    mline=$(printf '%s\n' "$MI" | grep " $exp " || true)
+    say "mountinfo: $mline"
+  done
+  if [ "$MI_OK" = 1 ]; then
+    ok "GPU sysfs binds appear in mountinfo with ro and match the planner list"
+  else
+    bad "GPU sysfs binds appear in mountinfo with ro and match the planner list" "$MI_MSG"
   fi
 else
-  skp "write under bound device/drm subtree fails EROFS/EACCES" "no sysfs bind without --gpu"
+  skp "GPU sysfs binds appear in mountinfo with ro and match the planner list" "no sysfs bind without --gpu"
 fi
 
 if [ -x "$PROBE_IN_CWD" ]; then

@@ -104,10 +104,16 @@ the GPU host):
 
 The `proc/` subtree that lists host PIDs using KFD, the whole
 `/sys/devices/virtual/kfd`, `/sys/bus/pci`, the module `version`
-file, and the full CPU/node trees are never bound. Without `--gpu`
-there is no `/sys` at all, exactly as in 0.7.0. The smoke script
-reports whether `rocminfo` is present in the sandbox and its gfx
-line count.
+file, and the full CPU/node trees are never bound. There is no
+`/sys` at all outside the binds (an empty tmpfs). The smoke
+script reports whether `rocminfo` is present in the sandbox and
+its gfx line count. The read-only proof is a mount-flag proof:
+a write probe would lie (`EISDIR` on directories, `EACCES` on
+root-owned attributes, even on a writable mount), so the leak
+case and the smoke script assert that every GPU sysfs bind
+appears in `/proc/self/mountinfo` with `ro` in its per-mount
+options, and that the list of GPU sysfs mounts matches the
+planner's list exactly.
 
 **Read-only sysfs `card*` entries (accepted for 0.7.1).** The
 `/sys/dev/char/<major>:<minor>/device/drm` bind is the GPU's

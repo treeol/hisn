@@ -227,9 +227,10 @@ if [ "$GPU" = 1 ]; then
   else
     for exp in $GPU_EXPECT; do
       mline=$(printf '%s\n' "$MI" | awk -v t="$exp" '$5 == t')
-      case "$mline" in
-        *",ro,"*|*",ro "*) : ;;
-        *) MI_OK=0; MI_MSG="NOT_RO:$exp:$mline" ;;
+      opts=$(printf '%s\n' "$mline" | cut -d' ' -f10)
+      case "$opts" in
+        ro|ro,*,*,*,*) : ;;
+        *) MI_OK=0; MI_MSG="NOT_RO:$exp:$opts" ;;
       esac
     done
   fi

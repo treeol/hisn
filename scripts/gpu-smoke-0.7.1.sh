@@ -125,28 +125,26 @@ done
 # ls -l /dev/kfd /dev/dri inside the sandbox.
 hisn_exec ls -l /dev/kfd /dev/dri
 devlist="$HISN_OUT"
+# Device-presence probes (test -e / grep -q on a listing). Naive
+# substring matching would misfire on ls's own absence errors
+# ("ls: cannot access '/dev/kfd'").
+kfd_present=0; render_present=0; card_present=0
+hisn_exec sh -c 'test -e /dev/kfd && echo kfd || echo none'; [ "$HISN_OUT" = kfd ] && kfd_present=1
+hisn_exec sh -c 'ls /dev/dri 2>/dev/null | grep -q "^renderD[0-9]*$" && echo render || echo none'
+[ "$HISN_OUT" = render ] && render_present=1
+hisn_exec sh -c 'ls /dev/dri 2>/dev/null | grep -q "^card[0-9]*$" && echo card || echo none'
+[ "$HISN_OUT" = card ] && card_present=1
 if [ "$GPU" = 1 ]; then
-  case "$devlist" in
-    *kfd*renderD*) ok "/dev/kfd + /dev/dri/renderD* visible" ;;
-    *) bad "/dev/kfd + /dev/dri/renderD* visible" "[$devlist]" ;;
-  esac
-  case "$devlist" in
-    *card*) bad "no card* node visible" "[$devlist]" ;;
-    *) ok "no card* node visible" ;;
-  esac
+  if [ "$kfd_present" = 1 ] && [ "$render_present" = 1 ]; then
+    ok "/dev/kfd + /dev/dri/renderD* visible"
+  else
+    bad "/dev/kfd + /dev/dri/renderD* visible" "kfd=$kfd_present render=$render_present [$devlist]"
+  fi
+  [ "$card_present" = 0 ] && ok "no card* node visible" || bad "no card* node visible" "[$devlist]"
 else
-  case "$devlist" in
-    *kfd*) bad "/dev/kfd absent without --gpu" "[$devlist]" ;;
-    *) ok "/dev/kfd absent without --gpu" ;;
-  esac
-  case "$devlist" in
-    *renderD*) bad "no renderD* without --gpu" "[$devlist]" ;;
-    *) ok "no renderD* without --gpu" ;;
-  esac
-  case "$devlist" in
-    *card*) bad "no card* node visible" "[$devlist]" ;;
-    *) ok "no card* node visible" ;;
-  esac
+  [ "$kfd_present" = 0 ] && ok "/dev/kfd absent without --gpu" || bad "/dev/kfd absent without --gpu" "[$devlist]"
+  [ "$render_present" = 0 ] && ok "no renderD* without --gpu" || bad "no renderD* without --gpu" "[$devlist]"
+  [ "$card_present" = 0 ] && ok "no card* node visible" || bad "no card* node visible" "[$devlist]"
 fi
 
 # ROCm userspace comes from the rootfs or a configured ro mount

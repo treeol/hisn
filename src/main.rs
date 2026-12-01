@@ -1492,6 +1492,21 @@ fn stop_finish(json: bool, session: &str, outcome: &str, msg: &str, exit: u8) ->
 
 /// Run a command body; with `--json` an `Err` becomes a `hisn-error/v1`
 /// object on stderr (exit 125, as the plain path) instead of `hisn: ...`.
+/// The `hisn-error/v1` code for a refusal message: a message
+/// naming `E_LIMITS_UNAVAILABLE` (0.7.0) or `E_GPU_UNAVAILABLE`
+/// (0.7.1) keeps that code instead of the generic command code.
+/// The launcher's `error ` re-raise prefix is tolerated.
+fn error_code_for<'a>(msg: &'a str, fallback: &'a str) -> &'a str {
+    let body = msg.strip_prefix("error ").unwrap_or(msg);
+    if body.starts_with("E_LIMITS_UNAVAILABLE") {
+        "E_LIMITS_UNAVAILABLE"
+    } else if body.starts_with("E_GPU_UNAVAILABLE") {
+        "E_GPU_UNAVAILABLE"
+    } else {
+        fallback
+    }
+}
+
 fn json_errors(json: bool, code: &str, r: Result<ExitCode>) -> Result<ExitCode> {
     match r {
         Err(e) if json => {
@@ -1504,16 +1519,7 @@ fn json_errors(json: bool, code: &str, r: Result<ExitCode>) -> Result<ExitCode> 
             // failures prefixed with "error ", so the prefix
             // check must tolerate it. Also, error messages carry
             // the code immediately after that prefix.
-            let body = msg.strip_prefix("error ").unwrap_or(&msg);
-            let code = if body.starts_with("E_LIMITS_UNAVAILABLE") {
-                "E_LIMITS_UNAVAILABLE"
-            } else if body.starts_with("E_GPU_UNAVAILABLE") {
-                // 0.7.1: same pattern as limits — a GPU refusal
-                // names E_GPU_UNAVAILABLE in the error object.
-                "E_GPU_UNAVAILABLE"
-            } else {
-                code
-            };
+            let code = error_code_for(&msg, code);
             eprintln!("{}", error_object(code, &msg));
             Ok(ExitCode::from(EXIT_INTERNAL))
         }
@@ -1742,6 +1748,29 @@ mod ls_tests {
             assert_eq!(v["outcome"], outcome);
             assert_eq!(v["exit"], exit);
         }
+    }
+
+    #[test]
+    fn error_code_for_maps_gpu_and_limits() {
+        // The code FIELD of the error object (Gate F re-check).
+        assert_eq!(
+            super::error_code_for("E_GPU_UNAVAILABLE: kfd-access", "E_RUN"),
+            "E_GPU_UNAVAILABLE"
+        );
+        assert_eq!(
+            super::error_code_for("error E_GPU_UNAVAILABLE: kfd-exists", "E_RUN"),
+            "E_GPU_UNAVAILABLE"
+        );
+        assert_eq!(
+            super::error_code_for("E_LIMITS_UNAVAILABLE: scope", "E_RUN"),
+            "E_LIMITS_UNAVAILABLE"
+        );
+        assert_eq!(super::error_code_for("boom", "E_RUN"), "E_RUN");
+        // A message merely containing the token does not map.
+        assert_eq!(
+            super::error_code_for("wrapped: E_GPU_UNAVAILABLE", "E_RUN"),
+            "E_RUN"
+        );
     }
 
     #[test]

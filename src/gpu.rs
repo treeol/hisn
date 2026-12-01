@@ -342,6 +342,22 @@ mod tests {
     }
 
     #[test]
+    fn gpu_device_name_grammar() {
+        assert!(is_gpu_device_name("kfd"));
+        assert!(is_gpu_device_name("dri/renderD128"));
+        for bad in [
+            "dri/card0",
+            "../kfd",
+            "kfd2",
+            "dri/",
+            "dri/renderD",
+            "dri/renderDx",
+        ] {
+            assert!(!is_gpu_device_name(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn render_node_grammar() {
         assert!(is_valid_render_node("renderD128"));
         assert!(is_valid_render_node("renderD0"));

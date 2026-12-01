@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# hisn 0.7.1 host verification (own copy of host-verify-0.7.0.sh,
+# hisn 0.7.1 host verification (own copy of host-verify-0.7.1.sh,
 # not sourced from it): build, unit tests, fmt, clippy, the
 # 0.6.7 legs (detached exec, journal cursor, idle, compat live part,
 # 0.6.5 caller additions, journal --wait, caller agent socket,
@@ -54,8 +54,8 @@ ver_cmp_ge() {
   [ -n "$a" ] || return 1
   [ "$(printf '%s\n%s\n' "$b" "$a" | sort -V | head -n 1)" = "$b" ]
 }
-OLDDIR="$ROOT/target/hv070-v067-wt"
-OLDTGT="$ROOT/target/hv070-v067-target"
+OLDDIR="$ROOT/target/hv071-v067-wt"
+OLDTGT="$ROOT/target/hv071-v067-target"
 OLD="$OLDTGT/release/hisn"
 
 # ===========================================================================
@@ -77,7 +77,7 @@ __limits | __sign | __e2e067)
     echo "E2E: pass=$P fail=$F skip=1"
     exit 0
   fi
-  trap 'for s in $($HISN ls </dev/null 2>/dev/null | awk "NR>1 && \$1~/^host071-/{print \$1}"); do $HISN stop "$s" >/dev/null 2>&1; done' TERM INT HUP EXIT
+  trap 'for s in $($HISN ls </dev/null 2>/dev/null | awk "NR>1 && \$1~/^host071-/{print \$1}"); do $HISN stop --session "$s" >/dev/null 2>&1; done' TERM INT HUP EXIT
   ok()  { P=$((P + 1)); echo "PASS  $1"; }
   bad() { F=$((F + 1)); echo "FAIL: $1 -- $(printf '%s' "${2:-}" | tr '\n' ' ' | head -c 300)"; }
   # Per-run unique session ids: a leftover session with the same id
@@ -147,7 +147,7 @@ PY
     sleep 2
     J2=$(jread "$S")
     case "$J2" in *"limits/oom"*) ok "limits/oom journaled after exec exceeds 1G limit";; *) bad "limits/oom journaled after exec exceeds 1G limit" "$(printf '%s' "$J2" | grep -o 'limits/oom' | wc -l)";; esac
-    $HISN stop "$S" >/dev/null 2>&1
+    $HISN stop --session "$S" >/dev/null 2>&1
     sleep 1
     S="host071-pids-$U"; $HISN run --session-id "$S" --cwd "$CWD" --pids 32 -- sleep 60 &
     for i in 1 2 3 4 5; do $HISN exec --session "$S" -- true 2>/dev/null && break; sleep 1; done
@@ -158,7 +158,7 @@ PY
     sleep 1
     P2=$(jread "$S" | grep -o 'limits/pids-max' | wc -l)
     [ "$P2" -ge 1 ] && ok "pids.max fork loop stops at max" || bad "pids.max fork loop stops at max" "events:$P2"
-    timeout 20 $HISN stop "$S" >/dev/null 2>&1 || $HISN kill --session "$S" >/dev/null 2>&1 || true
+    timeout 20 $HISN stop --session "$S" >/dev/null 2>&1 || $HISN kill --session "$S" >/dev/null 2>&1 || true
     sleep 1
     # oomstop: the main command itself OOMs. The session cannot be
     # waited on the background pid (hisn run is the launcher); the
@@ -197,7 +197,7 @@ PY
       [ -n "${AGENT_PID:-}" ] && kill "$AGENT_PID" 2>/dev/null
       rm -rf "$AGENT_DIR" 2>/dev/null
     }
-    trap 'sign_cleanup; for s in $($HISN ls </dev/null 2>/dev/null | awk "NR>1 && \$1~/^host071-/{print \$1}"); do $HISN stop "$s" >/dev/null 2>&1; done' TERM INT HUP EXIT
+    trap 'sign_cleanup; for s in $($HISN ls </dev/null 2>/dev/null | awk "NR>1 && \$1~/^host071-/{print \$1}"); do $HISN stop --session "$s" >/dev/null 2>&1; done' TERM INT HUP EXIT
     ssh-keygen -t ed25519 -f "$AGENT_DIR/key" -N "" -q 2>/dev/null || { echo "INFO  ssh-keygen failed to create a key; sign leg skips"; echo "E2E: pass=$P fail=$F skip=1"; exit 0; }
     # `ssh-agent -D` daemonizes and never returns, so it can
     # never be run inside `$(...)`: start it detached and read
@@ -266,7 +266,7 @@ TOML
       *) bad "ssh/sign exec_id field" "$SEATLINE" ;;
     esac
     [ "$SIGN_OK" = 1 ] && ok "signing-session signs via proxy" || bad "signing-session signs via proxy" "ssh-keygen -Y sign failed"
-    $HISN stop "$S" >/dev/null 2>&1
+    $HISN stop --session "$S" >/dev/null 2>&1
     sign_cleanup
     ;;
   e2e067)
@@ -274,7 +274,7 @@ TOML
     T=$!
     for _ in $(seq 1 30); do $HISN exec --session "$S" -- true 2>/dev/null && break; sleep 1; done
     [ "$($HISN exec --session "$S" -- echo smoke 2>/dev/null)" = "smoke" ] && ok "basic run/exec/stop (0.6.7 legs still green)" || bad "basic run/exec/stop" ""
-    $HISN stop "$S" >/dev/null 2>&1
+    $HISN stop --session "$S" >/dev/null 2>&1
     ;;
   esac
   echo "E2E: pass=$P fail=$F"
@@ -286,10 +286,10 @@ esac
 # ===========================================================================
 # Part 1: the verifier
 # ===========================================================================
-LOGDIR="$(mktemp -d /tmp/hisn-hv070.XXXXXX)" || exit 1
+LOGDIR="$(mktemp -d /tmp/hisn-hv071.XXXXXX)" || exit 1
 SUMMARY="$LOGDIR/summary.txt"
 : >"$SUMMARY"
-TMP=$(mktemp -d /tmp/hisn-hv070b.XXXXXX) || exit 1
+TMP=$(mktemp -d /tmp/hisn-hv071b.XXXXXX) || exit 1
 PASS=0 FAIL=0 TIMEOUT=0 SKIP=0
 say() { printf '%s\n' "$*" | tee -a "$SUMMARY"; }
 cleanup_all() {

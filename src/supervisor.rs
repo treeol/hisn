@@ -5185,10 +5185,7 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
             }
             Err(e) => {
                 journal.limits_unavailable("delegate-failed", "setup_scope", &e.to_string());
-                return Err(anyhow!(
-                    "{}: {e}",
-                    crate::limits::E_LIMITS_UNAVAILABLE
-                ));
+                return Err(anyhow!("{}: {e}", crate::limits::E_LIMITS_UNAVAILABLE));
             }
         }
     }

@@ -663,8 +663,7 @@ pub fn find_scope_dir_for_in(id: &str, root: &Path) -> Option<PathBuf> {
         };
         let entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
         for p in &entries {
-            if p.file_name().is_some_and(|n| *n == *want)
-                && p.join("cgroup.controllers").is_file()
+            if p.file_name().is_some_and(|n| *n == *want) && p.join("cgroup.controllers").is_file()
             {
                 return Some(p.clone());
             }
@@ -834,10 +833,7 @@ pub fn setup_scope(limits: &Limits) -> io::Result<ScopeSetup> {
     } else {
         // The own-subpath candidate is not a valid cgroup2 cgroup
         // (no cgroup.controllers). Try the name walk as a fallback.
-        let unit_name = sub
-            .rsplit('/')
-            .next()
-            .unwrap_or(&sub);
+        let unit_name = sub.rsplit('/').next().unwrap_or(&sub);
         // The id is the unit name without "hisn-" and ".scope".
         let bare_id = unit_name
             .strip_prefix("hisn-")
@@ -1592,10 +1588,7 @@ mod tests {
         let walk_target = root.join("walk.slice/hisn-fallback.scope");
         std::fs::create_dir_all(&walk_target).unwrap();
         std::fs::write(walk_target.join("cgroup.controllers"), "").unwrap();
-        assert_eq!(
-            find_scope_dir_for_in("fallback", root),
-            Some(walk_target)
-        );
+        assert_eq!(find_scope_dir_for_in("fallback", root), Some(walk_target));
     }
 
     #[test]

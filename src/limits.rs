@@ -692,6 +692,13 @@ fn named(step: &str, path: &Path, r: io::Result<()>) -> io::Result<()> {
     r.map_err(|e| io::Error::new(e.kind(), format!("{step} {}: {e}", path.display())))
 }
 
+/// Test-only re-export of [`named`] so supervisor tests can
+/// exercise the real error chain (0.7.1 0d).
+#[cfg(test)]
+pub(crate) fn named_for_test(step: &str, path: &Path, r: io::Result<()>) -> io::Result<()> {
+    named(step, path, r)
+}
+
 /// The scope's own cgroup subpath (relative to `/sys/fs/cgroup`)
 /// from `/proc/self/cgroup`'s `0::` line. Pure; unit-tested.
 pub fn parse_own_subpath(body: &str) -> Option<String> {

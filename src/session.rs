@@ -483,13 +483,33 @@ pub fn is_stale(path: &Path) -> bool {
         _ => return false,
     };
     // pid not alive → stale; alive with mismatched starttime → stale.
-    match sys::kill(pid, 0) {
-        Ok(()) => match sys::stat_starttime(pid) {
-            Ok(st) => st != recorded_start,
-            Err(_) => false, // cannot read stat — alive but unknown → not stale
+    stale_decision(
+        sys::kill(pid, 0).map_err(|e| e.raw_os_error()),
+        sys::stat_starttime(pid).ok(),
+        recorded_start,
+    )
+}
+
+/// The pure decision core of [`is_stale`], given the outcomes of
+/// `kill(pid, 0)` and `stat_starttime(pid)`. Split out so the
+/// uncertain arms (EPERM, unreadable /proc, pid reuse) are
+/// unit-testable without depending on the host's pid/uid layout
+/// (0.7.1 0e). `kill` outcome: `Ok(())` = alive (ours),
+/// `Err(Some(ESRCH))` = dead, any other `Err` = alive but not
+/// ours. `starttime` outcome: `Some(st)` = read, `None` = the
+/// /proc entry could not be read.
+fn stale_decision(
+    kill_outcome: Result<(), Option<i32>>,
+    starttime: Option<u64>,
+    recorded_start: u64,
+) -> bool {
+    match kill_outcome {
+        Ok(()) => match starttime {
+            Some(st) => st != recorded_start, // alive; mismatch = pid reused
+            None => false,                    // alive but unknown → not stale
         },
-        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => true,
-        Err(_) => false, // EPERM etc → alive, not stale
+        Err(Some(code)) if code == libc::ESRCH => true, // dead → stale
+        Err(_) => false,                                // EPERM etc → alive, not stale
     }
 }
 
@@ -1049,5 +1069,73 @@ mod tests {
         let wrong_uid = uid() + 1;
         let result = remove_safe(&s.path, wrong_uid);
         assert!(result.is_err());
+    }
+
+    /// 0.7.1 0e: `is_stale`'s uncertain cases must mean "not stale"
+    /// (fail safe), except a pid whose starttime mismatches the
+    /// recorded one (pid reuse — the original supervisor is gone).
+    /// Helper: a fake session dir whose control socket refuses
+    /// (nothing listening) and whose `supervisor.pid` records
+    /// `<pid> <start>`.
+    fn stale_dir(pid: i32, start: u64) -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("sess");
+        fs::create_dir(&dir).unwrap();
+        // No control.sock listener: connect fails with ENOENT,
+        // which counts as "refuses" (session.rs socket_refuses).
+        fs::write(dir.join("supervisor.pid"), format!("{pid} {start}")).unwrap();
+        (d, dir)
+    }
+
+    #[test]
+    fn stale_decision_uncertain_cases_are_not_stale() {
+        // 0.7.1 0e: every uncertain arm of stale_decision must mean
+        // "not stale" (fail safe), except a proven pid reuse.
+        // pid alive but not ours (EPERM etc. — anything but ESRCH).
+        assert!(!stale_decision(Err(Some(libc::EPERM)), Some(999), 1));
+        assert!(!stale_decision(Err(Some(libc::EACCES)), None, 1));
+        // pid reused: alive, starttime read back and mismatched.
+        assert!(stale_decision(Ok(()), Some(2), 1));
+        // unreadable /proc entry: alive, starttime unreadable.
+        assert!(!stale_decision(Ok(()), None, 1));
+        // dead pid: stale regardless of starttime outcome.
+        assert!(stale_decision(Err(Some(libc::ESRCH)), None, 1));
+        assert!(stale_decision(Err(Some(libc::ESRCH)), Some(1), 1));
+        // live supervisor, matching starttime: not stale.
+        assert!(!stale_decision(Ok(()), Some(1), 1));
+    }
+
+    #[test]
+    fn is_stale_pid_reused_starttime_mismatch_is_stale() {
+        // End-to-end through is_stale: the current process is alive
+        // with a real starttime; recording a different one
+        // simulates pid reuse. Socket absent → refuses.
+        let me = std::process::id() as i32;
+        let real = crate::sys::stat_starttime(me).unwrap();
+        let (_d, dir) = stale_dir(me, real + 1);
+        assert!(
+            is_stale(&dir),
+            "starttime mismatch (pid reused) must be stale"
+        );
+    }
+
+    #[test]
+    fn is_stale_unparseable_pid_file_is_not_stale() {
+        // Conservative pins around the decision: a pid file that
+        // names a live pid but records an unparseable starttime,
+        // or is malformed/empty, is not stale.
+        let me = std::process::id() as i32;
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("sess");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("supervisor.pid"), format!("{me} not-a-start")).unwrap();
+        assert!(
+            !is_stale(&dir),
+            "unparseable recorded starttime must be not stale"
+        );
+        fs::write(dir.join("supervisor.pid"), "not-a-pid not-a-start").unwrap();
+        assert!(!is_stale(&dir), "malformed pid file must be not stale");
+        fs::write(dir.join("supervisor.pid"), "").unwrap();
+        assert!(!is_stale(&dir), "empty pid file must be not stale");
     }
 }

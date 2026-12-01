@@ -7076,6 +7076,41 @@ pub fn client_request(session_arg: &str, req: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    /// 0.7.1 0d: the limits start error contains the
+    /// `E_LIMITS_UNAVAILABLE` token exactly once. Exercises the
+    /// real error chain: `setup_scope`'s `named()` step error
+    /// (limits.rs) formatted through the `anyhow!("{}: {e}", …)`
+    /// at the supervisor's setup_scope call site (5188), so
+    /// `anyhow` context layering cannot duplicate the token.
+    #[test]
+    fn limits_start_error_contains_token_exactly_once() {
+        use std::path::Path;
+        let io_err = std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "cgroup.subtree_control: No such file or directory",
+        );
+        // The supervisor wraps setup_scope's error as
+        // anyhow!("{}: {e}", E_LIMITS_UNAVAILABLE). Reproduce that
+        // exact formatting over a named-step error.
+        let named_err = crate::limits::named_for_test(
+            "cgroup.subtree_control",
+            Path::new("/sys/fs/cgroup/user.slice/cgroup.subtree_control"),
+            Err(io_err),
+        )
+        .unwrap_err();
+        let err = anyhow::anyhow!("{}: {named_err}", crate::limits::E_LIMITS_UNAVAILABLE);
+        let text = format!("{err}");
+        assert_eq!(
+            text.matches(crate::limits::E_LIMITS_UNAVAILABLE).count(),
+            1,
+            "token must appear exactly once in: {text}"
+        );
+        assert!(
+            text.starts_with(crate::limits::E_LIMITS_UNAVAILABLE),
+            "token must lead the error: {text}"
+        );
+    }
+
     // ---- 0.6.4 A1: detached exec
 
     /// `classify_peer_pidfd`: only ENOPROTOOPT/EOPNOTSUPP degrade;

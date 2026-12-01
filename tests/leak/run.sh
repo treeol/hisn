@@ -4429,11 +4429,12 @@ done
 rm -rf "$RDY_CWD"
 if [ "$_RDY_MEM_OK" = 0 ] && [ -n "$_RDY_MEM_ERR" ]; then
   # The --memory mode was probed and refused (no user manager /
-  # no delegation on this host): SKIP the two emitted RDY labels
-  # instead of failing every --memory iteration. The plain mode
-  # above still ran and is the measure on such hosts.
+  # no delegation on this host): SKIP only the both-modes RDY
+  # label instead of failing every --memory iteration. The plain
+  # mode above still ran and is the measure on such hosts, so its
+  # label must PASS, not skip (0.7.1 0b).
   skip "RDY exec and ls immediately after run --detach (10/10 per mode, both modes)" "limits probe refused: $_RDY_MEM_ERR"
-  skip "RDY exec and ls immediately after run --detach (10/10 plain mode; --memory not supported by this binary)" "limits probe refused: $_RDY_MEM_ERR"
+  [ "$RDY_ALL_OK" = 1 ] && pass "RDY exec and ls immediately after run --detach (10/10 plain mode; --memory not supported by this binary)"
 elif [ "$RDY_MODES" = "plain mem" ]; then
   [ "$RDY_ALL_OK" = 1 ] && pass "RDY exec and ls immediately after run --detach (10/10 per mode, both modes)"
 else

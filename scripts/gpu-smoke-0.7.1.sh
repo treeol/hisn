@@ -11,6 +11,9 @@
 # prints one summary line:
 #   GPU-SMOKE: pass=<n> fail=<n> skipped=<n>
 #
+# Use --hisn-bin/--probe-bin to run prebuilt binaries (e.g. musl
+# static builds on a host without cargo); then no build runs.
+#
 # The session is named gpu-smoke-<rand> and pruned by that exact
 # prefix only, so it can never touch other sessions. Never called
 # in CI (the GPU mode needs a real ROCm host with /dev/kfd).
@@ -18,19 +21,28 @@ set -u
 set -o pipefail
 
 GPU=1
+PREBUILT=0
 for arg in "$@"; do
   case "$arg" in
     --no-gpu) GPU=0 ;;
-    *) echo "usage: $0 [--no-gpu]"; exit 2 ;;
+    --hisn-bin=*) HISN="$arg" ; HISN="${HISN#--hisn-bin=}" ; PREBUILT=1 ;;
+    --probe-bin=*) PROBE="$arg" ; PROBE="${PROBE#--probe-bin=}" ; PREBUILT=1 ;;
+    *) echo "usage: $0 [--no-gpu] [--hisn-bin=<path>] [--probe-bin=<path>]"; exit 2 ;;
   esac
 done
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
-HISN="$ROOT/target/debug/hisn"
-PROBE_TARGET=$(rustc -vV | sed -n 's/^host: //p')
-PROBE="$ROOT/target/probe/$PROBE_TARGET/release/examples/leakprobe"
+[ -n "${HISN:-}" ] || HISN="$ROOT/target/debug/hisn"
+if [ -n "${PROBE:-}" ]; then
+  PREBUILT=1
+fi
+if [ "$PREBUILT" = 0 ]; then
+  PROBE_TARGET=$(rustc -vV | sed -n 's/^host: //p')
+  PROBE="$ROOT/target/probe/$PROBE_TARGET/release/examples/leakprobe"
+fi
+[ -n "${PROBE:-}" ] || PROBE="$ROOT/target/probe/release/examples/leakprobe"
 pass=0; fail=0; skipped=0
 
 say() { printf '%s\n' "$*"; }
@@ -38,6 +50,11 @@ ok()  { pass=$((pass + 1)); say "PASS  $1"; }
 bad() { fail=$((fail + 1)); say "FAIL  $1 ${2:+-- $2}"; }
 skp() { skipped=$((skipped + 1)); say "SKIP  $1 ${2:+-- $2}"; }
 
+if [ "$PREBUILT" = 1 ]; then
+  [ -x "$HISN" ] || { bad "hisn bin" "not executable: $HISN"; say "GPU-SMOKE: pass=$pass fail=$fail skipped=$skipped"; exit 1; }
+  [ -x "$PROBE" ] || { bad "probe bin" "not executable: $PROBE"; say "GPU-SMOKE: pass=$pass fail=$fail skipped=$skipped"; exit 1; }
+  ok "prebuilt binaries (builds skipped)"
+else
 # Build (target/ only; never installs).
 mkdir -p "$ROOT/target"
 if ! cargo build 2> "$ROOT/target/gpu-smoke-build.log"; then
@@ -65,6 +82,7 @@ if ! RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --example l
   exit 1
 fi
 ok "static probe built"
+fi
 
 # Mode requirement: GPU mode needs a real GPU host; --no-gpu proves
 # plumbing with no GPU requirement.
@@ -101,6 +119,10 @@ hisn_exec() {
   HISN_OUT=$out
 }
 
+RUN_LABEL="run starts"
+if [ "$GPU" = 1 ]; then
+  RUN_LABEL="run --gpu starts"
+fi
 if [ "$GPU" = 1 ]; then
   timeout 30 "$HISN" run --detach --name "$NAME" --cwd "$CWD" --gpu </dev/null >"$CWD/run.out" 2>"$CWD/run.err"
 else
@@ -108,11 +130,11 @@ else
 fi
 rc=$?
 if [ "$rc" != 0 ]; then
-  bad "run --gpu starts" "exit $rc: $(head -c 200 "$CWD/run.err")"
+  bad "$RUN_LABEL" "exit $rc: $(head -c 200 "$CWD/run.err")"
   say "GPU-SMOKE: pass=$pass fail=$fail skipped=$skipped"
   exit 1
 fi
-ok "run --gpu starts"
+ok "$RUN_LABEL"
 
 # Readiness: poll exec until the session accepts it.
 ready=0
@@ -125,15 +147,16 @@ done
 # ls -l /dev/kfd /dev/dri inside the sandbox.
 hisn_exec ls -l /dev/kfd /dev/dri
 devlist="$HISN_OUT"
-# Device-presence probes (test -e / grep -q on a listing). Naive
+# Device-presence probes (test -c / grep -q on a listing). Naive
 # substring matching would misfire on ls's own absence errors
-# ("ls: cannot access '/dev/kfd'").
+# ("ls: cannot access '/dev/kfd'"). Negative answers require a
+# clean exec (HISN_RC=0) so a failed exec is never a hollow PASS.
 kfd_present=0; render_present=0; card_present=0
-hisn_exec sh -c 'test -e /dev/kfd && echo kfd || echo none'; [ "$HISN_OUT" = kfd ] && kfd_present=1
-hisn_exec sh -c 'ls /dev/dri 2>/dev/null | grep -q "^renderD[0-9]*$" && echo render || echo none'
-[ "$HISN_OUT" = render ] && render_present=1
-hisn_exec sh -c 'ls /dev/dri 2>/dev/null | grep -q "^card[0-9]*$" && echo card || echo none'
-[ "$HISN_OUT" = card ] && card_present=1
+hisn_exec sh -c 'test -c /dev/kfd && echo kfd || echo none'; [ "$HISN_RC" = 0 ] && [ "$HISN_OUT" = kfd ] && kfd_present=1
+hisn_exec sh -c 'ls /dev/dri 2>/dev/null | grep -Eq "^renderD[0-9]+$" && echo render || echo none'
+[ "$HISN_RC" = 0 ] && [ "$HISN_OUT" = render ] && render_present=1
+hisn_exec sh -c 'ls /dev/dri 2>/dev/null | grep -Eq "^card[0-9]+$" && echo card || echo none'
+[ "$HISN_RC" = 0 ] && [ "$HISN_OUT" = card ] && card_present=1
 if [ "$GPU" = 1 ]; then
   if [ "$kfd_present" = 1 ] && [ "$render_present" = 1 ]; then
     ok "/dev/kfd + /dev/dri/renderD* visible"
@@ -150,20 +173,25 @@ fi
 # ROCm userspace comes from the rootfs or a configured ro mount
 # (ADR 0025). Missing rocminfo in the sandbox is a SKIP, never a
 # FAIL; report the host side so the run is interpretable.
+# The gfx count is a *line* count on both sides with matched
+# streams (2>&1); capture the sandbox stderr for the FAIL line.
+# rocminfo proves agent enumeration, not compute execution.
 hisn_exec sh -c 'command -v rocminfo || echo none'
 rocminfo="$HISN_OUT"
-if [ "$rocminfo" = "none" ]; then
+if [ "$rocminfo" = "none" ] || [ "$HISN_RC" != 0 ]; then
   skp "rocminfo" "rocminfo not in sandbox (host has it at ${HOST_ROCMINFO})"
 else
-  gfx=$(timeout 60 "$HISN" exec --session "$NAME" -- rocminfo </dev/null 2>/dev/null | grep -c gfx || true)
+  gfx=$(timeout 60 "$HISN" exec --session "$NAME" -- rocminfo </dev/null 2>&1 | grep -c gfx || true)
   [ "$gfx" -gt 0 ] && ok "rocminfo reports gfx ($gfx)" || bad "rocminfo reports gfx" "count=[$gfx]"
 fi
 
-# open() of /dev/kfd read-write via the static probe built above.
-# The probe is executed host-side? No: it is placed in the session
-# cwd ($CWD is mounted rw at the identical path) and run inside the
-# sandbox by path. It prints OK or the errno name; ENOENT is the
-# expected --no-gpu result.
+# open(/dev/kfd) and every /dev/dri/renderD* read-write via the
+# static probe. The probe is executed host-side? No: it is placed
+# in the session cwd ($CWD is mounted rw at the identical path)
+# and run inside the sandbox by path. It prints OK or the errno
+# name; ENOENT is the expected --no-gpu result. Render nodes are
+# probed individually: /dev/kfd openable does not prove the nodes.
+render_nodes=$(hisn_exec sh -c 'ls /dev/dri 2>/dev/null | grep -E "^renderD[0-9]+$" || true'; printf '%s' "$HISN_OUT")
 PROBE_IN_CWD="$CWD/$PROBE_BASENAME"
 if ! cp "$PROBE" "$PROBE_IN_CWD" 2>/dev/null; then
   bad "probe staged into session cwd" "cp to $PROBE_IN_CWD failed"
@@ -182,6 +210,22 @@ else
       *) bad "open(/dev/kfd, O_RDWR) in --no-gpu session fails ENOENT" "[$kfd_open]" ;;
     esac
   fi
+  # Every render node, one check each.
+  for node in $render_nodes; do
+    hisn_exec sh -c "exec '$PROBE_IN_CWD' open-rw /dev/dri/$node"
+    node_open="$HISN_OUT"
+    if [ "$GPU" = 1 ]; then
+      case "$node_open" in
+        OK*) ok "open(/dev/dri/$node, O_RDWR) inside sandbox" ;;
+        *) bad "open(/dev/dri/$node, O_RDWR) inside sandbox" "[$node_open]" ;;
+      esac
+    else
+      case "$node_open" in
+        *ENOENT*) ok "open(/dev/dri/$node, O_RDWR) in --no-gpu session fails ENOENT" ;;
+        *) bad "open(/dev/dri/$node, O_RDWR) in --no-gpu session fails ENOENT" "[$node_open]" ;;
+      esac
+    fi
+  done
   rm -f "$PROBE_IN_CWD"
 fi
 

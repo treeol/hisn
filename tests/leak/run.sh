@@ -4619,6 +4619,10 @@ else
     # every entry is satisfied with the named reason (R1).
     while IFS= read -r lim_entry; do
       case "$lim_entry" in \#*|"") continue ;; esac
+      case "$lim_entry" in
+        LIM:*) ;;
+        *) continue ;;
+      esac
       skip "$lim_entry" "cgroup v2 controllers not delegated on this host"
     done < "$HERE/MANIFEST"
     # The fail-closed cases still run: a host that cannot delegate
@@ -4650,6 +4654,10 @@ else
         LIM_PROBE_ERR=$(printf '%s' "$LIM_PROBE_OUT" | head -c 300)
         while IFS= read -r lim_entry; do
           case "$lim_entry" in \#*|"") continue ;; esac
+          case "$lim_entry" in
+            LIM:*) ;;
+            *) continue ;;
+          esac
           case "$lim_entry" in
             "LIM: fail-closed without systemd-run: exit 125 E_LIMITS_UNAVAILABLE"|"LIM: fail-closed leaves no session directory") ;;
             *) skip "$lim_entry" "limits probe refused: $LIM_PROBE_ERR" ;;

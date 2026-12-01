@@ -748,7 +748,11 @@ pub fn mountinfo_has_nsdelegate(mountinfo: &str) -> bool {
 /// `cgroup.controllers` body (space-separated). Pure; unit-tested.
 pub fn missing_controllers<'a>(available: &str, needed: &[&'a str]) -> Vec<&'a str> {
     let have: Vec<&str> = available.split_whitespace().collect();
-    needed.iter().copied().filter(|n| !have.contains(n)).collect()
+    needed
+        .iter()
+        .copied()
+        .filter(|n| !have.contains(n))
+        .collect()
 }
 
 /// Assert `cgroup.type` of `dir` is `domain` (plan §3).
@@ -919,7 +923,11 @@ pub fn setup_scope(limits: &Limits) -> io::Result<ScopeSetup> {
                 "controller enable {}: controller(s) not delegated to this scope: {} (available: {})",
                 scope_dir.join("cgroup.subtree_control").display(),
                 missing.join(", "),
-                if available.is_empty() { "none" } else { available.as_str() }
+                if available.is_empty() {
+                    "none"
+                } else {
+                    available.as_str()
+                }
             ),
         ));
     }

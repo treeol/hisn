@@ -805,6 +805,11 @@ pub fn plan_with_sysfs(
         {
             return true;
         }
+        // The `device/drm` bind is the GPU's `<pci>/drm` subtree
+        // (contains `card*`/`controlD*` by kernel construction):
+        // allowed as a sysfs *target* because libdrm needs it and
+        // reads are read-only; it never exposes a `/dev/dri/card*`
+        // device node (ADR 0025).
         if s.strip_prefix("/sys/dev/char/")
             .is_some_and(|rest| rest.ends_with("/device/drm"))
         {
@@ -844,9 +849,14 @@ pub fn plan_with_sysfs(
         }
         // The /sys root tmpfs (empty, created below) is the parent
         // of every bind; individual binds are always ro, and
-        // non-recursive (a file bind or a leaf dir bind): clients
-        // must name the exact subtree (e.g. `device/drm`, not
-        // `device`, so `<pci>/drm`'s `card*` is never exposed).
+        // non-recursive (a file bind or a leaf dir bind). sysfs is
+        // one mount: the bound directory's subdirectories are all
+        // visible — the bind names the exact subtree (e.g.
+        // `device/drm`, not `device`), but its content is not
+        // filtered. `device/drm` is the GPU's `<pci>/drm` subtree
+        // (contains `card*`/`controlD*` by kernel construction,
+        // readable read-only; no `/dev/dri/card*` node is ever
+        // bound — ADR 0025).
         ops.push(op_nodev(
             &b.target,
             Some(b.source.clone()),

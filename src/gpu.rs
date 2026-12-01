@@ -181,19 +181,25 @@ pub fn device_list(req: Option<&GpuRequest>, present: &[String]) -> Vec<String> 
 /// `source` is the host path to clone; `target` is the in-sandbox
 /// path (identical name so that host-real symlinks resolve the
 /// same). `pci` is the resolved PCI device dir for per-node binds
-/// (the grandparent of `drm/renderD<digits>`); it is *not* bound —
-/// the per-node bind is the render node's own directory (which
-/// carries `device -> <pci>` and `dev`), never `<pci>/drm` (which
-/// holds `card*`). The kfd binds are the topology tree only
+/// (the grandparent of `drm/renderD<digits>`); it is *not*
+/// separately bound. The kfd binds are the topology tree only
 /// (`/sys/devices/virtual/kfd/kfd/topology`, at both its real path
 /// and its `/sys/class/kfd` spelling); the `proc/` subtree
 /// (`/sys/devices/virtual/kfd/kfd/proc`) that lists host PIDs
 /// using KFD is never bound. The `amdgpu` module state
 /// (`/sys/module/amdgpu/initstate`, read by libhsa-runtime for
-/// the "ROCk module is loaded" check) is a single regular file
+/// the "ROCk module is loaded" check) is a non-recursive file
 /// bind, as is the per-node `dev/char` mapping
 /// (`/sys/dev/char/<major>:<minor>/device/drm`, read by libdrm
-/// to resolve `/dev/dri/renderD<N>` to its PCI device).
+/// to resolve `/dev/dri/renderD<N>` to its PCI device). The
+/// `device/drm` bind *is* the GPU's `<pci>/drm` subtree, which by
+/// kernel construction contains `card*`/`controlD*` and connector
+/// attributes; with the accepted "no `/dev/dri/card*` device nodes"
+/// rule these sysfs entries are readable read-only (ADR 0025).
+/// Binds are non-recursive, but sysfs is one mount: a non-recursive
+/// bind still exposes every subdirectory of the bound directory,
+/// never just the named leaf — the bind is exact, the content is
+/// not filtered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SysfsBind {
     pub source: std::path::PathBuf,
@@ -217,11 +223,18 @@ pub struct SysfsBind {
 ///      major:minor is read from `card<minor-128>`'s `dev`).
 ///
 /// Nothing else is bound: the `proc/` subtree listing host PIDs,
-/// the whole `/sys/devices/virtual/kfd`, `<pci>/drm` (which holds
-/// `card*`), `/sys/bus/pci`, and the full CPU/node trees are never
+/// the whole `/sys/devices/virtual/kfd`, `/sys/bus/pci`, the
+/// module `version` file, and the full CPU/node trees are never
 /// exposed. libhsakmt enumerates only what it can see, so binding
 /// less than the full tree is still correct — it never invents
 /// GPUs it cannot see.
+///
+/// The `device/drm` bind carries the `<pci>/drm` subtree
+/// (`card*`, `controlD*`, connector/EDID attributes); reads are
+/// read-only and no `/dev/dri/card*` device node is ever bound
+/// (ADR 0025, accepted for 0.7.1). Binds are non-recursive, but
+/// sysfs is one mount: the bound directory's subdirectories are
+/// all visible, never just the named leaf.
 ///
 /// Fails closed (an error naming the step, wrapped by the caller
 /// as `E_GPU_UNAVAILABLE`) when a required path is missing or is
@@ -283,7 +296,10 @@ pub fn resolve_sysfs_binds_at(
     //    The render node's `dev` file carries `major:minor`, so its
     //    `dev/char` mapping (`<major>:<minor>/device/drm`) is the
     //    per-node PCI/DMI files libdrm opens to resolve the node
-    //    (`/sys/dev/char/226:<minor>/device/drm`).
+    //    (a `<pci>/drm` subtree by kernel construction: contains
+    //    `card*`/`controlD*` — readable read-only, never a
+    //    `/dev/dri/card*` node; ADR 0025)
+    //     (`/sys/dev/char/226:<minor>/device/drm`).
     for node in nodes {
         let entry = sys.join("class/drm").join(node);
         check_sysfs_dir("render-node-sysfs-exists", &entry)?;

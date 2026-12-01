@@ -88,18 +88,41 @@ hisn exposes the device nodes only. ROCm userspace (`libhsa-runtime`,
 `rocminfo`, …) comes from the session rootfs or a read-only mount the
 user configures. A GPU-enabled session also exposes a narrow,
 read-only sysfs view (Block 3, verdict b, as diagnosed by strace on
-the GPU host): the kfd topology tree only
-(`/sys/devices/virtual/kfd/kfd/topology`, at both its real path and
-its `/sys/class/kfd` spelling), the CPU cache topology
-(`/sys/devices/system/cpu` and `/sys/devices/system/node`, the
-`node/<n>/cpu<N>/cache` subtrees libhsakmt reads), and per-node
-`/sys/class/drm/renderD*` entries (whose PCI dir is resolved for
-validation only — it is never bound, so `<pci>/drm` and its `card*`
-are never exposed). The `proc/` subtree that lists host PIDs using
-KFD, the whole `/sys/devices/virtual/kfd`, `/sys/bus/pci`, and the
-full CPU/node trees are never bound. Without `--gpu` there is no
-`/sys` at all, exactly as in 0.7.0. The smoke script reports
-whether `rocminfo` is present in the sandbox and its gfx line count.
+the GPU host):
+
+- the kfd topology tree only
+  (`/sys/devices/virtual/kfd/kfd/topology`, at both its real path and
+  its `/sys/class/kfd` spelling),
+- the CPU cache topology (`/sys/devices/system/cpu` and
+  `/sys/devices/system/node`: the `node/<n>/cpu<N>/cache` subtrees
+  libhsakmt reads),
+- per-node `/sys/class/drm/renderD*` entries (their PCI dir is
+  validated when the node is resolved, but is never separately
+  bound),
+- and the per-node `/sys/dev/char/<major>:<minor>/device/drm`
+  mapping that libdrm opens to resolve `/dev/dri/renderD<N>`.
+
+The `proc/` subtree that lists host PIDs using KFD, the whole
+`/sys/devices/virtual/kfd`, `/sys/bus/pci`, the module `version`
+file, and the full CPU/node trees are never bound. Without `--gpu`
+there is no `/sys` at all, exactly as in 0.7.0. The smoke script
+reports whether `rocminfo` is present in the sandbox and its gfx
+line count.
+
+**Read-only sysfs `card*` entries (accepted for 0.7.1).** The
+`/sys/dev/char/<major>:<minor>/device/drm` bind is the GPU's
+`<pci>/drm` subtree, and that subtree contains `card*`, `controlD*`
+and connector/EDID attributes. With `--gpu`, the sandbox can
+*read* them read-only — because the bind is read-only and because
+sysfs is a single mount, a non-recursive bind still exposes every
+subdirectory of the bound directory; this is not a file-level
+filter. No `/dev/dri/card*` *device node* is ever bound: the
+never-`card*` rule covers device nodes (KMS ioctls, framebuffer
+`mmap`, connector control), and the sysfs entries carry no such
+authority — they are kernel attribute files (link state, EDID,
+power). The two rules are deliberately different, and this
+distinction is worth revisiting if a device node class can ever be
+reached through sysfs attributes alone.
 
 ## Accepted new reach
 

@@ -786,18 +786,38 @@ pub fn plan_with_sysfs(
     // grammar as the device names, so a crafted `SysfsBind` is a
     // plan error, never a bind.
     /// `SysfsBind` targets the planner will ever emit (exact, plus
-    /// the per-node `renderD<digits>` grammar).
+    /// the per-node `renderD<digits>` grammar and the
+    /// `/sys/dev/char/<major>:<minor>/device` mapping).
     fn is_gpu_sysfs_target(t: &Path) -> bool {
         let s = t.to_string_lossy();
-        matches!(
+        if matches!(
             s.as_ref(),
             "/sys/devices/virtual/kfd/kfd/topology"
                 | "/sys/class/kfd/kfd/topology"
                 | "/sys/devices/system/cpu"
                 | "/sys/devices/system/node"
-        ) || s
-            .strip_prefix("/sys/class/drm/")
+                | "/sys/module/amdgpu/initstate"
+        ) {
+            return true;
+        }
+        if s.strip_prefix("/sys/class/drm/")
             .is_some_and(crate::gpu::is_valid_render_node)
+        {
+            return true;
+        }
+        if s.strip_prefix("/sys/dev/char/")
+            .is_some_and(|rest| rest.ends_with("/device"))
+        {
+            let dev = s
+                .strip_prefix("/sys/dev/char/")
+                .unwrap()
+                .strip_suffix("/device")
+                .unwrap();
+            if let Some((maj, min)) = dev.split_once(':') {
+                return maj.parse::<u32>().is_ok() && min.parse::<u32>().is_ok();
+            }
+        }
+        false
     }
     let mut seen_targets: BTreeSet<PathBuf> = BTreeSet::new();
     for b in gpu_sysfs {
@@ -1826,6 +1846,16 @@ mod tests {
                 pci: Some(PathBuf::from(
                     "/sys/devices/pci0000:00/0000:00:01.1/0000:01:00.0",
                 )),
+            },
+            crate::gpu::SysfsBind {
+                source: PathBuf::from("/sys/dev/char/226:0/device"),
+                target: PathBuf::from("/sys/dev/char/226:0/device"),
+                pci: None,
+            },
+            crate::gpu::SysfsBind {
+                source: PathBuf::from("/sys/module/amdgpu/initstate"),
+                target: PathBuf::from("/sys/module/amdgpu/initstate"),
+                pci: None,
             },
         ];
         let ops = plan_with_sysfs(&p, &facts(), &[], &["kfd".into()], &binds).unwrap();

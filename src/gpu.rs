@@ -180,19 +180,20 @@ pub fn device_list(req: Option<&GpuRequest>, present: &[String]) -> Vec<String> 
 /// One read-only sysfs bind for a GPU session (Block 3, verdict b).
 /// `source` is the host path to clone; `target` is the in-sandbox
 /// path (identical name so that host-real symlinks resolve the
-/// same). `pci` is the resolved PCI device dir *for
-/// documentation only*: no PCI dir is bound. The DRM/PCI bind is
-/// the canonical per-node directory `device/drm` under
-/// `/sys/dev/char/<major>:<minor>`, reached through the render
-/// node's own `/sys/class/drm` entry — this never exposes the
-/// `<pci>/drm` subtree, which holds `card*`.
-///
-/// The kfd binds are the topology tree only
-/// (`/sys/devices/virtual/kfd/kfd/topology`), bound at both its
-/// real path and its `/sys/class/kfd` spelling (`class/kfd/kfd`
-/// is a host symlink into `devices/virtual/kfd`). The `proc/`
-/// subtree (`/sys/devices/virtual/kfd/kfd/proc`) that lists host
-/// PIDs using KFD is never bound.
+/// same). `pci` is the resolved PCI device dir for per-node binds
+/// (the grandparent of `drm/renderD<digits>`); it is *not* bound —
+/// the per-node bind is the render node's own directory (which
+/// carries `device -> <pci>` and `dev`), never `<pci>/drm` (which
+/// holds `card*`). The kfd binds are the topology tree only
+/// (`/sys/devices/virtual/kfd/kfd/topology`, at both its real path
+/// and its `/sys/class/kfd` spelling); the `proc/` subtree
+/// (`/sys/devices/virtual/kfd/kfd/proc`) that lists host PIDs
+/// using KFD is never bound. The `amdgpu` module state
+/// (`/sys/module/amdgpu/initstate`, read by libhsa-runtime for
+/// the "ROCk module is loaded" check) is a single regular file
+/// bind, as is the per-node `dev/char` mapping
+/// (`/sys/dev/char/<major>:<minor>/device/drm`, read by libdrm
+/// to resolve `/dev/dri/renderD<N>` to its PCI device).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SysfsBind {
     pub source: std::path::PathBuf,
@@ -279,6 +280,10 @@ pub fn resolve_sysfs_binds_at(
         pci: None,
     });
     // 3. Per-node /sys/class/drm entries, each a distinct directory.
+    //    The render node's `dev` file carries `major:minor`, so its
+    //    `dev/char` mapping (`<major>:<minor>/device/drm`) is the
+    //    per-node PCI/DMI files libdrm opens to resolve the node
+    //    (`/sys/dev/char/226:<minor>/device/drm`).
     for node in nodes {
         let entry = sys.join("class/drm").join(node);
         check_sysfs_dir("render-node-sysfs-exists", &entry)?;
@@ -288,8 +293,56 @@ pub fn resolve_sysfs_binds_at(
             target: PathBuf::from("/sys/class/drm").join(node),
             pci: Some(pci),
         });
+        let dev = read_dev_file(&entry, node)?;
+        let dev_drm = sys.join(format!("dev/char/{dev}/device"));
+        check_sysfs_dir("dev-char-exists", &dev_drm)?;
+        out.push(SysfsBind {
+            source: dev_drm,
+            target: PathBuf::from(format!("/sys/dev/char/{dev}/device")),
+            pci: None,
+        });
     }
+    // 4. The amdgpu module state: libhsa-runtime reads
+    //    (/sys/module/amdgpu/initstate) for its "ROCk module is
+    //    loaded" check (strace on the GPU host). `version` is
+    //    intentionally not bound — rocminfo treats its absence as
+    //    "not present" and continues; `initstate` is the gate.
+    let amdgpu_init = sys.join("module/amdgpu/initstate");
+    if !amdgpu_init.exists() {
+        anyhow::bail!("amdgpu-module-exists {}: missing", amdgpu_init.display());
+    }
+    out.push(SysfsBind {
+        source: amdgpu_init,
+        target: PathBuf::from("/sys/module/amdgpu/initstate"),
+        pci: None,
+    });
     Ok(out)
+}
+
+/// Read a render node's `dev` file (`major:minor`, e.g. `226:128`).
+/// The node name prefix `renderD` gives the minor: `renderD<N>`
+/// has dev `226:<N-128>` on DRM (major 226, first render node is
+/// 128). The file is authoritative; the arithmetic is the
+/// fallback for nodes whose `dev` file is unreadable, matching
+/// the host layout `card<minor-128>` <-> `renderD<minor>`.
+fn read_dev_file(entry: &std::path::Path, node: &str) -> Result<String> {
+    let dev_path = entry.join("dev");
+    if let Ok(s) = std::fs::read_to_string(&dev_path) {
+        let s = s.trim().to_string();
+        if s.contains(':') {
+            return Ok(s);
+        }
+    }
+    let minor = node
+        .strip_prefix("renderD")
+        .and_then(|n| n.parse::<u32>().ok())
+        .ok_or_else(|| {
+            anyhow!(
+                "dev-char-exists {}: node {node:?} has no dev file",
+                entry.display()
+            )
+        })?;
+    Ok(format!("226:{}", minor - 128))
 }
 
 /// `check_sysfs_dir` for a bind source: must exist and be a directory.
@@ -772,11 +825,15 @@ mod tests {
         std::fs::create_dir_all(sys.join("devices/virtual/kfd/kfd/topology/nodes/0")).unwrap();
         std::fs::create_dir_all(sys.join("devices/system/cpu")).unwrap();
         std::fs::create_dir_all(sys.join("devices/system/node")).unwrap();
+        std::fs::create_dir_all(sys.join("module/amdgpu")).unwrap();
+        std::fs::write(sys.join("module/amdgpu/initstate"), "live\n").unwrap();
         let pci_a = sys.join("devices/pci0000:00/0000:00:01.1/0000:01:00.0");
         let pci_b = sys.join("devices/pci0000:00/0000:00:03.1/0000:04:00.0");
         std::fs::create_dir_all(pci_a.join("drm/renderD128")).unwrap();
         std::fs::create_dir_all(pci_b.join("drm/renderD129")).unwrap();
         std::fs::create_dir_all(sys.join("class/drm")).unwrap();
+        // dev/char/226:0/device/drm exists for fallback dev math.
+        std::fs::create_dir_all(sys.join("dev/char/226:0/device")).unwrap();
         std::os::unix::fs::symlink(
             "../../devices/pci0000:00/0000:00:01.1/0000:01:00.0/drm/renderD128",
             sys.join("class/drm/renderD128"),
@@ -792,7 +849,7 @@ mod tests {
             render_nodes: None,
         };
         let binds = resolve_sysfs_binds_at(&req, &["renderD128".into()], sys).unwrap();
-        assert_eq!(binds.len(), 4);
+        assert_eq!(binds.len(), 6);
         // topology (both spellings), cpu, node, then per-node
         assert_eq!(
             binds[0].target,
@@ -811,6 +868,14 @@ mod tests {
         assert_eq!(
             binds[3].target,
             std::path::Path::new("/sys/class/drm/renderD128")
+        );
+        assert_eq!(
+            binds[4].target,
+            std::path::Path::new("/sys/dev/char/226:0/device")
+        );
+        assert_eq!(
+            binds[5].target,
+            std::path::Path::new("/sys/module/amdgpu/initstate")
         );
         // pci points at the node's own PCI dir, not the sibling
         let pci = binds[3].pci.clone().unwrap();
@@ -847,6 +912,8 @@ mod tests {
         std::fs::create_dir_all(sys.join("devices/virtual/kfd/kfd/topology")).unwrap();
         std::fs::create_dir_all(sys.join("devices/system/cpu")).unwrap();
         std::fs::create_dir_all(sys.join("devices/system/node")).unwrap();
+        std::fs::create_dir_all(sys.join("module/amdgpu")).unwrap();
+        std::fs::write(sys.join("module/amdgpu/initstate"), "live\n").unwrap();
         let e = resolve_sysfs_binds_at(&req, &["renderD128".into()], sys)
             .unwrap_err()
             .to_string();

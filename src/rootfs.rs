@@ -187,6 +187,9 @@ fn proc_fd_path(fd: &OwnedFd) -> PathBuf {
 }
 
 /// Clone `src` (a host path) into a detached mount and attach it at `target`.
+/// A symlinked final component (e.g. `/sys/class/drm/renderD128`) is resolved
+/// to its canonical directory before cloning: `AT_SYMLINK_NOFOLLOW` would
+/// clone the link itself, which cannot be moved onto a directory (EINVAL).
 fn bind_onto(
     src: &Path,
     target: &OwnedFd,
@@ -194,12 +197,13 @@ fn bind_onto(
     readonly: bool,
     extra: u64,
 ) -> io::Result<()> {
+    let src = std::fs::canonicalize(src)?;
     let mut flags =
         sys::OPEN_TREE_CLONE | sys::OPEN_TREE_CLOEXEC | libc::AT_SYMLINK_NOFOLLOW as u32;
     if recursive {
         flags |= sys::AT_RECURSIVE;
     }
-    let tree = sys::open_tree(libc::AT_FDCWD, &sys::cstr(src)?, flags)?;
+    let tree = sys::open_tree(libc::AT_FDCWD, &sys::cstr(&src)?, flags)?;
     attach_tree(&tree, target, recursive, readonly, extra)
 }
 

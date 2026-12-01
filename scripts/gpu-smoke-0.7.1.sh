@@ -24,6 +24,7 @@ bad() { fail=$((fail + 1)); say "FAIL  $1 ${2:+-- $2}"; }
 skp() { skipped=$((skipped + 1)); say "SKIP  $1 ${2:+-- $2}"; }
 
 # Build (target/ only; never installs).
+mkdir -p "$ROOT/target"
 if ! cargo build 2> "$ROOT/target/gpu-smoke-build.log"; then
   bad "build" "see target/gpu-smoke-build.log"
   say "GPU-SMOKE: pass=0 fail=1 skipped=0"

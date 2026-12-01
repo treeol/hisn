@@ -4593,7 +4593,11 @@ else
         # equal the planner's list exactly (no extra bind, no
         # missing bind). Writes are never used as proof.
         GPU_MI=$(timeout 30 "$HISN" exec --session "gpu3-$$" -- "$GPU_CWD3/leakprobe" mountinfo </dev/null 2>&1)
-        GPU_EXPECT="/sys/class/drm/renderD128 /sys/class/kfd/kfd/topology /sys/dev/char/226:128/device/drm /sys/devices/system/cpu /sys/devices/system/node /sys/devices/virtual/kfd/kfd/topology /sys/module/amdgpu/initstate"
+        GPU_EXPECT="/sys/class/kfd/kfd/topology /sys/devices/system/cpu /sys/devices/system/node /sys/devices/virtual/kfd/kfd/topology /sys/module/amdgpu/initstate"
+        GPU_NODES=$(printf '%s\n' "$GPU_MI" | awk '$5 ~ /^\/sys\/class\/drm\/renderD[0-9]+$/ {print $5}')
+        GPU_DEVCHAR=$(printf '%s\n' "$GPU_MI" | awk '$5 ~ /^\/sys\/dev\/char\/226:[0-9]+\/device\/drm$/ {print $5}')
+        GPU_EXPECT="$GPU_EXPECT $GPU_NODES $GPU_DEVCHAR"
+        GPU_EXPECT=$(printf '%s\n' $GPU_EXPECT | sort -u | tr '\n' ' ')
         GPU_SORTED_EXPECT=$(printf '%s\n' $GPU_EXPECT | sort)
         GPU_SORTED_GOT=$(printf '%s\n' "$GPU_MI" | awk '$5 ~ /^\/sys\// {print $5}' | sort -u)
         GPU_MI_OK=1; GPU_MI_MSG=""

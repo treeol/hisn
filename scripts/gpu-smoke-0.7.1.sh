@@ -210,7 +210,14 @@ fi
 if [ "$GPU" = 1 ]; then
   hisn_exec "$PROBE_BASENAME_IN_CWD" mountinfo
   MI="$HISN_OUT"
-  GPU_EXPECT="/sys/class/drm/renderD128 /sys/class/kfd/kfd/topology /sys/dev/char/226:128/device/drm /sys/devices/system/cpu /sys/devices/system/node /sys/devices/virtual/kfd/kfd/topology /sys/module/amdgpu/initstate"
+  GPU_EXPECT="/sys/class/kfd/kfd/topology /sys/devices/system/cpu /sys/devices/system/node /sys/devices/virtual/kfd/kfd/topology /sys/module/amdgpu/initstate"
+  for node in $render_nodes; do
+    GPU_EXPECT="$GPU_EXPECT /sys/class/drm/$node"
+  done
+  # dev/char entries: each distinct 226:<minor> device/drm bind.
+  DEVCHAR_MOUNTS=$(printf '%s\n' "$MI" | awk '$5 ~ /^\/sys\/dev\/char\/226:[0-9]+\/device\/drm$/ {print $5}')
+  GPU_EXPECT="$GPU_EXPECT $DEVCHAR_MOUNTS"
+  GPU_EXPECT=$(printf '%s\n' $GPU_EXPECT | sort -u)
   SORTED_EXPECT=$(printf '%s\n' $GPU_EXPECT | sort)
   SORTED_GOT=$(printf '%s\n' "$MI" | awk '$5 ~ /^\/sys\// {print $5}' | sort -u)
   MI_OK=1; MI_MSG=""

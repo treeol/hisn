@@ -197,6 +197,14 @@ fn bind_onto(
     readonly: bool,
     extra: u64,
 ) -> io::Result<()> {
+    // A symlinked final component (e.g. `/sys/class/drm/renderD128`)
+    // is resolved to its canonical directory before cloning:
+    // `AT_SYMLINK_NOFOLLOW` would clone the link itself, which
+    // cannot be moved onto a directory (EINVAL). Canonicalizing
+    // the *whole* src would also expose the `<pci>/drm` subtree
+    // (which holds `card*`) through a `device` bind: callers that
+    // want only the subset use `device/drm` as the src (see
+    // `resolve_sysfs_binds`).
     let src = std::fs::canonicalize(src)?;
     let mut flags =
         sys::OPEN_TREE_CLONE | sys::OPEN_TREE_CLOEXEC | libc::AT_SYMLINK_NOFOLLOW as u32;

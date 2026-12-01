@@ -843,11 +843,14 @@ pub fn plan_with_sysfs(
             });
         }
         // The /sys root tmpfs (empty, created below) is the parent
-        // of every bind; individual binds are always ro.
+        // of every bind; individual binds are always ro, and
+        // non-recursive (a file bind or a leaf dir bind): clients
+        // must name the exact subtree (e.g. `device/drm`, not
+        // `device`, so `<pci>/drm`'s `card*` is never exposed).
         ops.push(op_nodev(
             &b.target,
             Some(b.source.clone()),
-            MountKind::BindRo { recursive: true },
+            MountKind::BindRo { recursive: false },
         ));
     }
     // /sys root: empty tmpfs, sealed ro after the binds are in
@@ -1865,9 +1868,12 @@ mod tests {
         assert!(sys.source.is_none());
         for b in &binds {
             let o = find(&ops, &b.target.display().to_string()).expect("sysfs bind");
+            // Non-recursive: the bind is exactly the named subtree
+            // (e.g. `device/drm`), never a parent that would pull
+            // in `<pci>/drm`'s `card*`.
             assert_eq!(
                 o.kind,
-                MountKind::BindRo { recursive: true },
+                MountKind::BindRo { recursive: false },
                 "{:?}",
                 b.target
             );

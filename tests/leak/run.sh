@@ -4468,6 +4468,10 @@ else
     while IFS= read -r gpu_entry; do
       case "$gpu_entry" in \#*|"") continue ;; esac
       case "$gpu_entry" in
+        GPU:*) ;;
+        *) continue ;;
+      esac
+      case "$gpu_entry" in
         "GPU: with --gpu on host without /dev/kfd: exit 125 E_GPU_UNAVAILABLE"|"GPU: fail-closed leaves no session directory") ;;
         *) skip "$gpu_entry" "no /dev/kfd on this host" ;;
       esac

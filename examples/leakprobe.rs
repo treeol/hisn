@@ -667,9 +667,29 @@ fn cmd_abs_sock_connect(name: &str) -> String {
     }
 }
 
+/// Open `path` read-write (`O_RDWR | O_CLOEXEC`); report
+/// `OK`/`ERR:<errno>` without reading the device. Used by the GPU
+/// smoke script to check `/dev/kfd` is openable RW inside the sandbox.
+fn cmd_open_rw(path: &str) -> String {
+    // SAFETY: open with a NUL-terminated path created by CString.
+    let cpath = match CString::new(path) {
+        Ok(p) => p,
+        Err(_) => return "BAD_PATH".into(),
+    };
+    let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+    if fd < 0 {
+        last_errno()
+    } else {
+        // SAFETY: fd is fresh from open above.
+        unsafe { libc::close(fd) };
+        "OK".into()
+    }
+}
+
 fn dispatch(a: &[String]) -> String {
     let arg = |i: usize| a.get(i).map(String::as_str).unwrap_or("");
     match arg(0) {
+        "open-rw" => cmd_open_rw(arg(1)),
         "ppid" => cmd_ppid(),
         "ppid-chain" => cmd_ppid_chain(),
         "zombies" => cmd_zombies(),

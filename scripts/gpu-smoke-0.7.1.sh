@@ -176,27 +176,62 @@ fi
 # The gfx count is a *line* count on both sides with matched
 # streams (2>&1); capture the sandbox stderr for the FAIL line.
 # rocminfo proves agent enumeration, not compute execution.
+# Report the host gfx count next to the sandbox count.
+HOST_GFX=$(rocminfo 2>&1 | grep -c gfx || true)
 hisn_exec sh -c 'command -v rocminfo || echo none'
 rocminfo="$HISN_OUT"
 if [ "$rocminfo" = "none" ] || [ "$HISN_RC" != 0 ]; then
   skp "rocminfo" "rocminfo not in sandbox (host has it at ${HOST_ROCMINFO})"
 else
   gfx=$(timeout 60 "$HISN" exec --session "$NAME" -- rocminfo </dev/null 2>&1 | grep -c gfx || true)
-  [ "$gfx" -gt 0 ] && ok "rocminfo reports gfx ($gfx)" || bad "rocminfo reports gfx" "count=[$gfx]"
+  say "rocminfo gfx: host=$HOST_GFX sandbox=$gfx"
+  if [ "$gfx" -gt 0 ] && [ "$HOST_GFX" -gt 0 ] && [ "$gfx" = "$HOST_GFX" ]; then
+    ok "rocminfo reports gfx ($gfx, matches host $HOST_GFX)"
+  else
+    bad "rocminfo reports gfx" "sandbox=$gfx host=$HOST_GFX"
+  fi
 fi
 
-# open(/dev/kfd) and every /dev/dri/renderD* read-write via the
-# static probe. The probe is executed host-side? No: it is placed
-# in the session cwd ($CWD is mounted rw at the identical path)
-# and run inside the sandbox by path. It prints OK or the errno
-# name; ENOENT is the expected --no-gpu result. Render nodes are
-# probed individually: /dev/kfd openable does not prove the nodes.
+# Read-only sysfs: a write under the bound device/drm subtree
+# must fail (EROFS/EACCES). Only the write is asserted; the
+# device/drm bind itself is <pci>/drm by kernel construction.
+# Probe staging must happen before this check (the write probe
+# runs inside the session).
 render_nodes=$(hisn_exec sh -c 'ls /dev/dri 2>/dev/null | grep -E "^renderD[0-9]+$" || true'; printf '%s' "$HISN_OUT")
 PROBE_IN_CWD="$CWD/$PROBE_BASENAME"
+PROBE_BASENAME_IN_CWD="$PROBE_IN_CWD"
 if ! cp "$PROBE" "$PROBE_IN_CWD" 2>/dev/null; then
   bad "probe staged into session cwd" "cp to $PROBE_IN_CWD failed"
 else
   chmod +x "$PROBE_IN_CWD"
+fi
+
+if [ "$GPU" = 1 ]; then
+  hisn_exec sh -c 'ls /sys/dev/char 2>/dev/null | grep -q "^226:" && echo devchar || echo nodevchar'
+  if [ "$HISN_RC" = 0 ] && [ "$HISN_OUT" = devchar ]; then
+    hisn_exec sh -c 'ls /sys/dev/char/226:128/device/drm >/dev/null 2>&1 && echo drmpresent || echo nodrm'
+    if [ "$HISN_RC" = 0 ] && [ "$HISN_OUT" = drmpresent ]; then
+      hisn_exec sh -c 'ls /sys/dev/char/226:128/device/drm/renderD128/uevent >/dev/null 2>&1 && echo ueventpresent || echo nouevent'
+      if [ "$HISN_RC" = 0 ] && [ "$HISN_OUT" = ueventpresent ]; then
+        hisn_exec "$PROBE_BASENAME_IN_CWD" write /sys/dev/char/226:128/device/drm/renderD128/uevent
+        case "$HISN_OUT" in
+          EROFS*|EACCES*|EPERM*) ok "write under bound device/drm subtree fails EROFS/EACCES" ;;
+          *) bad "write under bound device/drm subtree fails EROFS/EACCES" "[$HISN_OUT]" ;;
+        esac
+      else
+        skp "write under bound device/drm subtree fails EROFS/EACCES" "no uevent file under device/drm/renderD128 in sandbox"
+      fi
+    else
+      skp "write under bound device/drm subtree fails EROFS/EACCES" "no device/drm in sandbox"
+    fi
+  else
+    skp "write under bound device/drm subtree fails EROFS/EACCES" "no /sys/dev/char in sandbox"
+  fi
+else
+  skp "write under bound device/drm subtree fails EROFS/EACCES" "no sysfs bind without --gpu"
+fi
+
+if [ -x "$PROBE_IN_CWD" ]; then
   hisn_exec sh -c "exec '$PROBE_IN_CWD' open-rw /dev/kfd"
   kfd_open="$HISN_OUT"
   if [ "$GPU" = 1 ]; then

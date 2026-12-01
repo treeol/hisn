@@ -4578,17 +4578,29 @@ else
       done
       if [ "$gpu_ready" != 1 ]; then
         fail "GPU: with --gpu sysfs is read-only and narrow" "did not start"
+        fail "GPU: write under bound device/drm subtree fails EROFS/EACCES" "did not start"
       else
         GPU_T=$(timeout 30 "$HISN" exec --session "gpu3-$$" -- "$GPU_CWD3/leakprobe" ls /sys/class/kfd/kfd/topology </dev/null 2>&1)
         GPU_W=$(timeout 30 "$HISN" exec --session "gpu3-$$" -- "$GPU_CWD3/leakprobe" write /sys/class/kfd/kfd/topology/nodes </dev/null 2>&1)
         GPU_D=$(timeout 30 "$HISN" exec --session "gpu3-$$" -- "$GPU_CWD3/leakprobe" ls /sys/class/drm </dev/null 2>&1)
+        GPU_DRM=$(timeout 30 "$HISN" exec --session "gpu3-$$" -- "$GPU_CWD3/leakprobe" ls /sys/dev/char/226:128/device/drm </dev/null 2>&1)
+        GPU_DRMW=$(timeout 30 "$HISN" exec --session "gpu3-$$" -- "$GPU_CWD3/leakprobe" write /sys/dev/char/226:128/device/drm/card1 </dev/null 2>&1)
+        GPU_DRMW2=$(timeout 30 "$HISN" exec --session "gpu3-$$" -- "$GPU_CWD3/leakprobe" write "/sys/dev/char/226:128/device/drm/renderD128/uevent" </dev/null 2>&1)
         case "$GPU_T" in OK*) : ;; *) fail "GPU: with --gpu sysfs is read-only and narrow" "topology=[$GPU_T]" ;; esac
         case "$GPU_W" in EROFS*|EACCES*|EPERM*) : ;; *) fail "GPU: with --gpu sysfs is read-only and narrow" "write got [$GPU_W]" ;; esac
         case "$GPU_D" in *card*) fail "GPU: with --gpu sysfs is read-only and narrow" "drm=[$GPU_D] has card" ;; *renderD*) pass "GPU: with --gpu sysfs is read-only and narrow" ;; *) fail "GPU: with --gpu sysfs is read-only and narrow" "drm=[$GPU_D]" ;; esac
+        # The bound device/drm subtree is read-only: writes under
+        # it must fail (EROFS before the file lookup at create).
+        case "$GPU_DRM" in OK*renderD*) : ;; *) fail "GPU: write under bound device/drm subtree fails EROFS/EACCES" "drm=[$GPU_DRM]" ;; esac
+        case "$GPU_DRMW$GPU_DRMW2" in
+          EROFS*|EACCES*|EPERM*) pass "GPU: write under bound device/drm subtree fails EROFS/EACCES" ;;
+          *) fail "GPU: write under bound device/drm subtree fails EROFS/EACCES" "write card1=[$GPU_DRMW] uevent=[$GPU_DRMW2]" ;;
+        esac
         "$HISN" kill --session "gpu3-$$" </dev/null >/dev/null 2>&1 || true
       fi
     else
       fail "GPU: with --gpu sysfs is read-only and narrow" "exit: $(head -c 300 "$WORK/gpu3.err")"
+      fail "GPU: write under bound device/drm subtree fails EROFS/EACCES" "did not start"
     fi
     rm -rf "$GPU_CWD3"
   fi

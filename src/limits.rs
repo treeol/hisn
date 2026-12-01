@@ -1522,6 +1522,18 @@ mod tests {
     }
 
     #[test]
+    fn scope_dir_for_finds_real_213_layout() {
+        // The real .213 cgroup layout (from /proc/self/cgroup):
+        // 0::/user.slice/user-1000.slice/user@1000.service/app.slice/hisn-<id>.scope
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let layout = "user.slice/user-1000.slice/user@1000.service/app.slice/hisn-test-id.scope";
+        let target = root.join(layout);
+        std::fs::create_dir_all(&target).unwrap();
+        assert_eq!(find_scope_dir_for_in("test-id", root), Some(target));
+    }
+
+    #[test]
     fn oom_pids_parsing_and_delta() {
         // memory.events: oom_kill line among others
         let mem = "low 0\nhigh 0\nmax 4\noom 2\noom_kill 5\noom_group_kill 0\n";

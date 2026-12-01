@@ -744,6 +744,13 @@ pub fn mountinfo_has_nsdelegate(mountinfo: &str) -> bool {
     false
 }
 
+/// The `needed` controllers that are absent from a scope's
+/// `cgroup.controllers` body (space-separated). Pure; unit-tested.
+pub fn missing_controllers<'a>(available: &str, needed: &[&'a str]) -> Vec<&'a str> {
+    let have: Vec<&str> = available.split_whitespace().collect();
+    needed.iter().copied().filter(|n| !have.contains(n)).collect()
+}
+
 /// Assert `cgroup.type` of `dir` is `domain` (plan §3).
 fn assert_domain(dir: &Path) -> io::Result<()> {
     let t = read_trim(&dir.join("cgroup.type"))?;
@@ -886,6 +893,33 @@ pub fn setup_scope(limits: &Limits) -> io::Result<ScopeSetup> {
             format!(
                 "child cgroup mkdir {}: session/cgroup.kill is missing (kernel < 5.14?)",
                 sess.display()
+            ),
+        ));
+    }
+    // Fail closed with the real reason when a needed controller is
+    // not delegated to this scope. Writing "+cpu" for a controller
+    // missing from `cgroup.controllers` returns a bare ENOENT, which
+    // reads as "file not found" although the file exists.
+    let mut needed: Vec<&str> = Vec::new();
+    if limits.memory_bytes.is_some() || limits.swap_bytes.is_some() {
+        needed.push("memory");
+    }
+    if limits.cpu_quota.is_some() {
+        needed.push("cpu");
+    }
+    if limits.pids.is_some() {
+        needed.push("pids");
+    }
+    let available = read_trim(&scope_dir.join("cgroup.controllers"))?;
+    let missing = missing_controllers(&available, &needed);
+    if !missing.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "controller enable {}: controller(s) not delegated to this scope: {} (available: {})",
+                scope_dir.join("cgroup.subtree_control").display(),
+                missing.join(", "),
+                if available.is_empty() { "none" } else { available.as_str() }
             ),
         ));
     }
@@ -1562,6 +1596,24 @@ mod tests {
                 "{layout:?}"
             );
         }
+    }
+
+    #[test]
+    fn missing_controllers_names_what_is_not_delegated() {
+        // A runner that delegates memory and pids but not cpu.
+        assert_eq!(
+            missing_controllers("memory pids", &["memory", "cpu", "pids"]),
+            vec!["cpu"]
+        );
+        assert!(missing_controllers("cpu memory pids io", &["memory", "cpu"]).is_empty());
+        // Nothing delegated at all: every needed one is named, in order.
+        assert_eq!(
+            missing_controllers("", &["memory", "pids"]),
+            vec!["memory", "pids"]
+        );
+        // Substrings must not count (`cpuset` is not `cpu`).
+        assert_eq!(missing_controllers("cpuset", &["cpu"]), vec!["cpu"]);
+        assert!(missing_controllers("memory", &[]).is_empty());
     }
 
     #[test]

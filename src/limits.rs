@@ -683,12 +683,7 @@ fn write_str(path: &Path, value: &str) -> io::Result<()> {
 /// fail-closed `E_LIMITS_UNAVAILABLE` names *which* operation
 /// failed instead of a bare "No such file or directory".
 fn named(step: &str, path: &Path, r: io::Result<()>) -> io::Result<()> {
-    r.map_err(|e| {
-        io::Error::new(
-            e.kind(),
-            format!("{step} {}: {e}", path.display()),
-        )
-    })
+    r.map_err(|e| io::Error::new(e.kind(), format!("{step} {}: {e}", path.display())))
 }
 
 /// The scope's own cgroup subpath (relative to `/sys/fs/cgroup`)

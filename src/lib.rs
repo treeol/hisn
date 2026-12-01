@@ -12,6 +12,7 @@ pub mod exec;
 pub mod execcli;
 pub mod execlog;
 pub mod gitreport;
+pub mod gpu;
 pub mod grant;
 pub mod init;
 pub mod journal;

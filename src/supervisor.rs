@@ -3293,6 +3293,12 @@ pub struct Prepared {
     /// applies these to cgroups; until then `prepare` refuses a
     /// non-empty value (fail closed, Gate B1).
     pub limits: crate::limits::Limits,
+    /// 0.7.1 (ADR 0025): effective GPU request after the
+    /// CLI-over-profile merge. `None` when GPU is off. The device
+    /// checks (fail-closed, `E_GPU_UNAVAILABLE`) run in `run`
+    /// before the session dir is created; the checked device list
+    /// is passed to the mount planner.
+    pub gpu: Option<crate::gpu::GpuRequest>,
 }
 
 pub fn prepare(args: &RunArgs, uid: u32) -> Result<Prepared> {
@@ -3340,16 +3346,17 @@ pub fn prepare(args: &RunArgs, uid: u32) -> Result<Prepared> {
         Some(prof) => (prof.home.clone(), prof.rootfs.clone(), prof.net.clone()),
         None => (None, None, None),
     };
-    let (services, forwards, host_services, ssh, limits_cfg) = match profile_doc {
+    let (services, forwards, host_services, ssh, limits_cfg, gpu_cfg) = match profile_doc {
         Some(ProfileDoc {
             services,
             forwards,
             host_services,
             ssh,
             limits,
+            gpu,
             ..
-        }) => (services, forwards, host_services, ssh, limits),
-        None => (Vec::new(), Vec::new(), Vec::new(), None, None),
+        }) => (services, forwards, host_services, ssh, limits, gpu),
+        None => (Vec::new(), Vec::new(), Vec::new(), None, None, None),
     };
     // 0.7.0: merge the profile `[limits]` with the CLI flags
     // (plan §5). CLI wins per key. The effective limits are
@@ -3382,6 +3389,13 @@ pub fn prepare(args: &RunArgs, uid: u32) -> Result<Prepared> {
     };
     let limits = crate::limits::merge_limits(limits_cfg.as_ref(), &cli_limits)
         .map_err(|why| anyhow!("invalid limits ({why})"))?;
+    // 0.7.1 (ADR 0025): effective GPU request, CLI wins over the
+    // profile. Validation errors are hard errors here (bad vendor
+    // or bad node name — the same errors surface validation
+    // produces; normally unreachable because check_command and
+    // Profile::parse already rejected them).
+    let gpu = crate::gpu::GpuRequest::effective(gpu_cfg.as_ref(), args.gpu, &args.gpu_nodes)
+        .map_err(|e| anyhow!("invalid gpu ({e})"))?;
     let ov = Overrides {
         cwd: args.cwd.as_ref().map(|c| {
             if c.is_absolute() {
@@ -3437,6 +3451,7 @@ pub fn prepare(args: &RunArgs, uid: u32) -> Result<Prepared> {
         ssh,
         rootfs_display,
         limits,
+        gpu,
     })
 }
 
@@ -3444,7 +3459,11 @@ pub fn prepare(args: &RunArgs, uid: u32) -> Result<Prepared> {
 /// profile from the CLI overrides so the RISK line is still printed
 /// (the same synthesis `compute_risk_entries` used before).
 fn compute_risk_from_cli(args: &RunArgs) -> Result<Vec<profile::RiskEntry>> {
-    if args.home_persist.is_some() || args.rootfs_path.is_some() {
+    if args.home_persist.is_some()
+        || args.rootfs_path.is_some()
+        || args.gpu
+        || !args.gpu_nodes.is_empty()
+    {
         let synth = ProfileDoc {
             version: profile::PROFILE_VERSION.to_string(),
             policy: Policy::default(),
@@ -3462,6 +3481,11 @@ fn compute_risk_from_cli(args: &RunArgs) -> Result<Vec<profile::RiskEntry>> {
             host_services: Vec::new(),
             docker: None,
             limits: None,
+            gpu: (args.gpu || !args.gpu_nodes.is_empty()).then(|| crate::gpu::GpuConfig {
+                enabled: true,
+                vendor: None,
+                render_nodes: (!args.gpu_nodes.is_empty()).then(|| args.gpu_nodes.clone()),
+            }),
         };
         Ok(profile::compute_risks(&synth))
     } else {
@@ -3739,6 +3763,8 @@ fn run_limits_scoped(
         memory: args.memory.clone(),
         cpus: args.cpus,
         pids: args.pids,
+        gpu: args.gpu,
+        gpu_nodes: args.gpu_nodes.clone(),
         // 0.7.0 Gate B2: pass the detach mode through so
         // InitConfig.detach and the tty decision match the
         // non-limits path (inner_args.detach was hardcoded false).
@@ -4693,6 +4719,20 @@ fn run_supervisor_inner(
     }
     mountinfo_check(&policy, &prep.roots)?;
 
+    // 0.7.1 (ADR 0025): GPU device checks — BEFORE the session
+    // dir, registry name and tmp dir below are created, in a
+    // fixed order, each a named step in the error:
+    //   1. /dev/kfd exists and is a char device
+    //   2. each requested renderD node exists and is a char device
+    //   3. the calling user can open each read-write
+    // (access(R_OK|W_OK) — never group names). Fail-closed:
+    // E_GPU_UNAVAILABLE (exit 125), never a session without the GPU.
+    let gpu_devices: Vec<String> = match &prep.gpu {
+        Some(req) => crate::gpu::check_gpu_devices(req)
+            .map_err(|e| anyhow!("{}: {}", crate::gpu::E_GPU_UNAVAILABLE, e))?,
+        None => Vec::new(),
+    };
+
     let facts = HostFacts::probe(&policy, uid, gid, &username);
     // Only rw initial grants need a pre-created directory (Landlock anchors a
     // write rule on an existing inode). ro grants are created by the helper and
@@ -4703,7 +4743,7 @@ fn run_supervisor_inner(
         .filter(|(_, m)| *m == Mode::Rw)
         .map(|(p, _)| PathBuf::from(p))
         .collect();
-    let plan = mounts::plan(&policy, &facts, &grant_dirs).context("mount plan")?;
+    let plan = mounts::plan(&policy, &facts, &grant_dirs, &gpu_devices).context("mount plan")?;
 
     let id = match &args.session_id {
         Some(i) if is_valid_session_id(i) => i.clone(),
@@ -4879,6 +4919,8 @@ fn run_supervisor_inner(
             declared_env: &declared_env,
             ready_fd,
             limits: prep.limits,
+            gpu: prep.gpu.clone(),
+            gpu_devices: gpu_devices.clone(),
             listener,
         }),
         Err(e) => Err(e),
@@ -5027,6 +5069,13 @@ struct SessionStart<'a> {
     /// 0.7.0: effective session limits (plan §5). `Limits::none()`
     /// when nothing was requested — then no cgroup work happens.
     limits: crate::limits::Limits,
+    /// 0.7.1 (ADR 0025): effective GPU request (or `None`).
+    /// The device checks already passed in `run`; this feeds
+    /// the `gpu/attached` journal record + `gpu.json`.
+    gpu: Option<crate::gpu::GpuRequest>,
+    /// 0.7.1: the checked GPU device names bound into `/dev`
+    /// (`kfd`, `dri/renderD…`). Empty when GPU is off.
+    gpu_devices: Vec<String>,
     /// The control listener, bound as soon as the session dir is
     /// published (before namespaces/helpers are set up): `ls`
     /// lists the session the moment the dir appears, and a client
@@ -5124,6 +5173,8 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
         declared_env,
         ready_fd,
         limits,
+        gpu,
+        gpu_devices,
         listener,
     } = start;
     let session_started = std::time::Instant::now();
@@ -5151,6 +5202,29 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
     let journal = crate::journal::Journal::new(workspace_dir.clone(), session_id.to_owned());
     let session_name = sessionmeta::read(&sdir.path).and_then(|m| m.name);
     journal.session_start_with_marker(session_name.as_deref());
+    // 0.7.1 (ADR 0025): one `gpu/attached` record + `gpu.json`
+    // (for `ls --json`), after the device checks passed and the
+    // bind is in the plan. Node names only, never paths.
+    if let Some(req) = &gpu {
+        let nodes: Vec<String> = gpu_devices
+            .iter()
+            .filter_map(|d| d.strip_prefix("dri/").map(str::to_string))
+            .collect();
+        let file = crate::gpu::GpuFile {
+            vendor: req.vendor.clone(),
+            nodes: nodes.clone(),
+        };
+        if let Err(e) = crate::gpu::write_gpu_file(&sdir.path, &file) {
+            return Err(anyhow!(
+                "{}: writing gpu.json: {e}",
+                crate::gpu::E_GPU_UNAVAILABLE
+            ));
+        }
+        // Journal after gpu.json is durable (limits/applied has
+        // the same placement: after the cgroup writes succeed).
+        // The BindDevice ops are in the plan the helper executes.
+        journal.gpu_attached(&req.vendor, &nodes);
+    }
     // 0.7.0 (plan §3): cgroup setup, inside the scope. The
     // session dir exists by now, so a failure can be journaled
     // as `limits/unavailable` (post-prepare path) + exit 125.
@@ -8078,7 +8152,7 @@ mod tests {
         };
         f.toolchain.insert("/usr".into(), mounts::EntryKind::Dir);
         f.etc.insert("hosts".into(), mounts::EntryKind::File);
-        mounts::plan(policy, &f, &[]).unwrap()
+        mounts::plan(policy, &f, &[], &[]).unwrap()
     }
 
     fn policy() -> ResolvedPolicy {
@@ -8156,6 +8230,8 @@ mod tests {
             memory,
             cpus: None,
             pids: None,
+            gpu: false,
+            gpu_nodes: vec![],
         };
         // Profile with [limits]: merged into Prepared::limits
         // (application is the launcher's job, Block 2).
@@ -8224,6 +8300,8 @@ mod tests {
             memory: None,
             cpus: None,
             pids: None,
+            gpu: false,
+            gpu_nodes: vec![],
         };
         let p = prepare(&args, 1000).unwrap();
         assert_eq!(p.policy.cwd, cwd);

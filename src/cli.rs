@@ -230,6 +230,17 @@ pub struct RunArgs {
     /// `[limits] pids`.
     #[arg(long, value_name = "PIDS")]
     pub pids: Option<u64>,
+    /// ROCm GPU passthrough (0.7.1, ADR 0025): expose `/dev/kfd`
+    /// and all `/dev/dri/renderD*` nodes to the sandbox. Fail-closed:
+    /// a session that cannot expose the GPU does not start (exit
+    /// 125, `E_GPU_UNAVAILABLE`).
+    #[arg(long)]
+    pub gpu: bool,
+    /// ROCm GPU passthrough (0.7.1): expose only this render node
+    /// (repeatable, e.g. `--gpu-node renderD128`). Implies `--gpu`.
+    /// Wins over the profile's `[gpu] render_nodes`.
+    #[arg(long = "gpu-node", value_name = "NODE")]
+    pub gpu_nodes: Vec<String>,
     /// Start the session without a command: PID 1 only reaps, and the
     /// session lives until `hisn kill` / SIGTERM. Use `hisn exec` to run things in it.
     #[arg(long)]
@@ -292,6 +303,15 @@ impl RunArgs {
             pids: self.pids,
         };
         if let Some(first) = validate_cli_limits(&cli).into_iter().next() {
+            return Err(first);
+        }
+        // 0.7.1: `--gpu-node` names use the same grammar as the
+        // profile's `[gpu] render_nodes` (`^renderD[0-9]+$`), so
+        // no path component can be smuggled in.
+        if let Some(first) = crate::gpu::validate_cli_gpu_nodes(&self.gpu_nodes)
+            .into_iter()
+            .next()
+        {
             return Err(first);
         }
         Ok(())

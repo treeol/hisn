@@ -411,6 +411,11 @@ pub enum PlanError {
         dst: PathBuf,
         reason: String,
     },
+    /// A GPU device name that is not `kfd` or `dri/renderD<digits>`
+    /// (0.7.1, ADR 0025). Defence in depth in the planner: the
+    /// supervisor checks first, but a bad name never binds.
+    #[error("gpu device {name}: only kfd and dri/renderD<digits> may be bound")]
+    GpuDevice { name: String },
 }
 
 /// True if a top-level `/etc` entry name is masked by default (brief:
@@ -499,10 +504,18 @@ fn under_etc(p: &Path) -> Option<&Path> {
 /// Ordering: parents before children (by path depth, stable), later
 /// declaration wins on an equal target. This keeps `/tmp` tmpfs before a cwd
 /// below it, and masks after the trees they cover.
+/// 0.7.1 (ADR 0025): GPU devices to bind into `/dev` — bare device
+/// names (`kfd`, `dri/renderD128`) already checked host-side by
+/// the supervisor (fail-closed `E_GPU_UNAVAILABLE` before the
+/// session dir exists). Empty ⇒ no GPU devices. Only these exact
+/// nodes are ever bound; nothing else from `/dev/dri`.
+pub const GPU_KFD: &str = "kfd";
+
 pub fn plan(
     policy: &ResolvedPolicy,
     facts: &HostFacts,
     grant_dirs: &[PathBuf],
+    gpu_devices: &[String],
 ) -> Result<Vec<MountOp>, PlanError> {
     let host_net = policy.network == crate::policy::Network::Host;
     let mut ops: Vec<MountOp> = Vec::new();
@@ -768,6 +781,20 @@ pub fn plan(
         let t = Path::new("/dev").join(n);
         ops.push(op(&t, Some(t.clone()), MountKind::BindDevice));
     }
+    // 0.7.1 (ADR 0025): GPU devices — exactly the checked list
+    // (`kfd` + `dri/renderD<digits>`), same names in the sandbox.
+    // Nothing else from /dev/dri is ever bound. The executor's
+    // ensure_file creates the `dri` parent dir (rootfs.rs).
+    // The planner enforces the invariant itself (defence in
+    // depth): any other name is a plan error, never a bind.
+    for name in gpu_devices {
+        let ok = name == GPU_KFD || crate::gpu::is_gpu_device_name(name);
+        if !ok {
+            return Err(PlanError::GpuDevice { name: name.clone() });
+        }
+        let t = Path::new("/dev").join(name);
+        ops.push(op(&t, Some(t.clone()), MountKind::BindDevice));
+    }
     ops.push(op("/dev/pts", None, MountKind::Devpts));
     for (name, target) in [
         ("ptmx", "pts/ptmx"),
@@ -977,7 +1004,7 @@ mod tests {
             "alice:x:1234:5678:alice:/run/hisn/home:/bin/sh\n"
         );
         assert_eq!(group_stub(&f), "alice:x:5678:\n");
-        let ops = plan(&pol("/w"), &f, &[]).unwrap();
+        let ops = plan(&pol("/w"), &f, &[], &[]).unwrap();
         for (t, want) in [
             (
                 "/etc/passwd",
@@ -1024,7 +1051,7 @@ mod tests {
 
     #[test]
     fn etc_is_an_allowlist_without_secrets() {
-        let ops = plan(&pol("/work/p"), &facts(), &[]).unwrap();
+        let ops = plan(&pol("/work/p"), &facts(), &[], &[]).unwrap();
         let t = targets(&ops);
         for secret in [
             "/etc/shadow",
@@ -1073,7 +1100,7 @@ mod tests {
         let mut p = pol("/work/p");
         p.shm = true;
         p.shm_size = 32;
-        let ops = plan(&p, &facts(), &[]).unwrap();
+        let ops = plan(&p, &facts(), &[], &[]).unwrap();
         let shm = find(&ops, "/dev/shm").expect("/dev/shm must be in plan");
         let expected = 32u64 << 20;
         assert!(matches!(
@@ -1088,7 +1115,7 @@ mod tests {
 
     #[test]
     fn shm_absent_by_default() {
-        let ops = plan(&pol("/work/p"), &facts(), &[]).unwrap();
+        let ops = plan(&pol("/work/p"), &facts(), &[], &[]).unwrap();
         assert!(
             find(&ops, "/dev/shm").is_none(),
             "/dev/shm must not be in plan by default"
@@ -1099,7 +1126,7 @@ mod tests {
     fn tmp_size_controls_tmpfs() {
         let mut p = pol("/work/p");
         p.tmp_size = 512;
-        let ops = plan(&p, &facts(), &[]).unwrap();
+        let ops = plan(&p, &facts(), &[], &[]).unwrap();
         let tmp = find(&ops, "/tmp").unwrap();
         let expected = 512u64 << 20;
         assert!(matches!(tmp.kind, MountKind::Tmpfs { size, .. } if size == expected));
@@ -1116,7 +1143,7 @@ mod tests {
         for network in [Network::None, Network::Host] {
             let mut p = pol("/work/p");
             p.network = network;
-            let ops = plan(&p, &f, &[]).unwrap();
+            let ops = plan(&p, &f, &[], &[]).unwrap();
             assert_eq!(
                 find(&ops, "/etc/nsswitch.conf").map(|o| &o.kind),
                 Some(&MountKind::BindRo { recursive: true }),
@@ -1125,7 +1152,7 @@ mod tests {
         }
         let mut p = pol("/work/p");
         p.network = Network::Open;
-        let ops = plan(&p, &f, &[]).unwrap();
+        let ops = plan(&p, &f, &[], &[]).unwrap();
         assert_eq!(
             find(&ops, "/etc/nsswitch.conf").unwrap().kind,
             MountKind::Generated {
@@ -1146,7 +1173,7 @@ mod tests {
         p.network = Network::Host;
         let mut f = facts();
         f.resolv_conf = Some(Ok("nameserver 1.1.1.1\n".into()));
-        let ops = plan(&p, &f, &[]).unwrap();
+        let ops = plan(&p, &f, &[], &[]).unwrap();
         assert_eq!(
             find(&ops, "/etc/resolv.conf").unwrap().kind,
             MountKind::Generated {
@@ -1384,7 +1411,7 @@ mod tests {
             src: PathBuf::from("/host/secret-ish/app.conf"),
             dst: PathBuf::from("/etc-app/app.conf"),
         }]);
-        let ops = plan(&p, &facts(), &[]).unwrap();
+        let ops = plan(&p, &facts(), &[], &[]).unwrap();
         let o = find(&ops, "/etc-app/app.conf").expect("mounted at dst");
         assert_eq!(
             o.source.as_deref(),
@@ -1405,7 +1432,7 @@ mod tests {
             src: PathBuf::from("/opt/tc"),
             dst: PathBuf::from("/opt/tc"),
         }]);
-        let ops = plan(&p, &facts(), &[]).unwrap();
+        let ops = plan(&p, &facts(), &[], &[]).unwrap();
         let o = find(&ops, "/opt/tc").unwrap();
         assert_eq!(o.kind, MountKind::BindRo { recursive: true });
         assert_eq!(o.source.as_deref(), Some(Path::new("/opt/tc")));
@@ -1419,7 +1446,7 @@ mod tests {
             src: PathBuf::from("/host/x"),
             dst: PathBuf::from("/tmp/x"),
         }]);
-        match plan(&p, &facts(), &[]) {
+        match plan(&p, &facts(), &[], &[]) {
             Err(PlanError::RoConflict { dst, reason, .. }) => {
                 assert_eq!(dst, PathBuf::from("/tmp/x"));
                 assert!(reason.contains("/tmp"), "{reason}");
@@ -1436,7 +1463,7 @@ mod tests {
             src: PathBuf::from("/host/x"),
             dst: PathBuf::from("/bin"),
         }]);
-        match plan(&p, &facts(), &[]) {
+        match plan(&p, &facts(), &[], &[]) {
             Err(PlanError::RoConflict { reason, .. }) => {
                 assert!(reason.contains("/bin"), "{reason}");
             }
@@ -1452,7 +1479,7 @@ mod tests {
             dst: PathBuf::from("/usr/lib/x"),
         }]);
         assert!(matches!(
-            plan(&p, &facts(), &[]),
+            plan(&p, &facts(), &[], &[]),
             Err(PlanError::RoConflict { .. })
         ));
     }
@@ -1463,7 +1490,7 @@ mod tests {
         p.network = Network::Host;
         let mut f = facts();
         f.resolv_conf = Some(Err("no usable DNS resolver".into()));
-        match plan(&p, &f, &[]) {
+        match plan(&p, &f, &[], &[]) {
             Err(PlanError::NoResolver(m)) => assert!(m.contains("no usable DNS resolver")),
             other => panic!("expected NoResolver, got {other:?}"),
         }
@@ -1471,7 +1498,7 @@ mod tests {
 
     #[test]
     fn toolchain_is_ro_and_symlinks_are_recreated() {
-        let ops = plan(&pol("/work/p"), &facts(), &[]).unwrap();
+        let ops = plan(&pol("/work/p"), &facts(), &[], &[]).unwrap();
         assert_eq!(
             find(&ops, "/usr").unwrap().kind,
             MountKind::BindRo { recursive: true }
@@ -1497,7 +1524,7 @@ mod tests {
 
     #[test]
     fn cwd_is_rw_recursive_at_identical_path_and_parents_come_first() {
-        let ops = plan(&pol("/tmp/proj"), &facts(), &[]).unwrap();
+        let ops = plan(&pol("/tmp/proj"), &facts(), &[], &[]).unwrap();
         let cwd = find(&ops, "/tmp/proj").unwrap();
         assert_eq!(cwd.kind, MountKind::BindRw { recursive: true });
         assert_eq!(cwd.source.as_deref(), Some(Path::new("/tmp/proj")));
@@ -1513,7 +1540,7 @@ mod tests {
 
     #[test]
     fn cwd_equal_to_tmp_replaces_the_private_tmp() {
-        let ops = plan(&pol("/tmp"), &facts(), &[]).unwrap();
+        let ops = plan(&pol("/tmp"), &facts(), &[], &[]).unwrap();
         let tmp: Vec<_> = ops
             .iter()
             .filter(|o| o.target == Path::new("/tmp"))
@@ -1524,14 +1551,14 @@ mod tests {
 
     #[test]
     fn home_modes() {
-        let ops = plan(&pol("/work/p"), &facts(), &[]).unwrap();
+        let ops = plan(&pol("/work/p"), &facts(), &[], &[]).unwrap();
         assert!(matches!(
             find(&ops, SANDBOX_HOME).unwrap().kind,
             MountKind::Tmpfs { mode: 0o700, .. }
         ));
         let mut p = pol("/work/p");
         p.home = Home::Path("/cache/home".into());
-        let ops = plan(&p, &facts(), &[]).unwrap();
+        let ops = plan(&p, &facts(), &[], &[]).unwrap();
         let h = find(&ops, SANDBOX_HOME).unwrap();
         assert_eq!(h.kind, MountKind::BindRw { recursive: false });
         assert_eq!(h.source.as_deref(), Some(Path::new("/cache/home")));
@@ -1542,7 +1569,7 @@ mod tests {
         let mut p = pol("/work/p");
         p.ro = vec!["/opt/toolchains".into()];
         p.rw = vec!["/data/out".into()];
-        let ops = plan(&p, &facts(), &[]).unwrap();
+        let ops = plan(&p, &facts(), &[], &[]).unwrap();
         assert_eq!(
             find(&ops, "/opt/toolchains").unwrap().kind,
             MountKind::BindRo { recursive: true }
@@ -1564,7 +1591,7 @@ mod tests {
         let mut f = facts();
         f.masks.insert("/work/p/.secrets".into(), EntryKind::Dir);
         f.masks.insert("/work/p/.env".into(), EntryKind::File);
-        let ops = plan(&p, &f, &[]).unwrap();
+        let ops = plan(&p, &f, &[], &[]).unwrap();
         assert_eq!(
             find(&ops, "/work/p/.secrets").unwrap().kind,
             MountKind::MaskDir
@@ -1588,7 +1615,7 @@ mod tests {
         let mut f = facts();
         f.masks.insert("/srv/thing".into(), EntryKind::File);
         assert_eq!(
-            plan(&p, &f, &[]).unwrap_err(),
+            plan(&p, &f, &[], &[]).unwrap_err(),
             PlanError::MaskOutsideTree {
                 path: "/srv/thing".into()
             }
@@ -1606,7 +1633,7 @@ mod tests {
         ] {
             let mut p = pol("/work/p");
             p.ro = vec![path.into()];
-            let e = plan(&p, &facts(), &[]).unwrap_err();
+            let e = plan(&p, &facts(), &[], &[]).unwrap_err();
             if is_masked {
                 assert!(
                     matches!(e, PlanError::MaskedEtcOverlap { .. }),
@@ -1618,19 +1645,19 @@ mod tests {
         }
         // cwd and rw too
         let p = pol("/etc/ssh");
-        assert!(plan(&p, &facts(), &[]).is_err());
+        assert!(plan(&p, &facts(), &[], &[]).is_err());
         let mut p = pol("/work/p");
         p.rw = vec!["/etc".into()];
-        assert!(plan(&p, &facts(), &[]).is_err());
+        assert!(plan(&p, &facts(), &[], &[]).is_err());
         // an unmasked etc subpath is fine
         let mut p = pol("/work/p");
         p.ro = vec!["/etc/ssl/certs".into()];
-        assert!(plan(&p, &facts(), &[]).is_ok());
+        assert!(plan(&p, &facts(), &[], &[]).is_ok());
     }
 
     #[test]
     fn proc_dev_are_fixed_and_complete() {
-        let ops = plan(&pol("/work/p"), &facts(), &[]).unwrap();
+        let ops = plan(&pol("/work/p"), &facts(), &[], &[]).unwrap();
         assert_eq!(find(&ops, "/proc").unwrap().kind, MountKind::Proc);
         let dev: Vec<_> = ops
             .iter()
@@ -1652,8 +1679,48 @@ mod tests {
     }
 
     #[test]
+    fn gpu_devices_planner_rejects_non_gpu_names() {
+        // Defence in depth: the planner itself refuses any name
+        // that is not kfd / dri/renderD<digits>.
+        let p = pol("/work/p");
+        for bad in ["dri/card0", "../kvm", "kfd2", "dri/"] {
+            assert!(
+                plan(&p, &facts(), &[], &[bad.to_string()]).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_devices_bind_exactly_the_checked_names() {
+        // 0.7.1 (ADR 0025): with GPU devices requested, the plan
+        // binds exactly kfd + dri/renderD* (same names), nothing
+        // else from /dev/dri, and the baseline /dev is unchanged.
+        let p = pol("/work/p");
+        let devs = vec!["kfd".to_string(), "dri/renderD128".to_string()];
+        let ops = plan(&p, &facts(), &[], &devs).unwrap();
+        let kfd = find(&ops, "/dev/kfd").expect("kfd bind");
+        assert_eq!(kfd.kind, MountKind::BindDevice);
+        assert_eq!(kfd.source.as_deref(), Some(Path::new("/dev/kfd")));
+        let rd = find(&ops, "/dev/dri/renderD128").expect("renderD bind");
+        assert_eq!(rd.kind, MountKind::BindDevice);
+        assert_eq!(rd.source.as_deref(), Some(Path::new("/dev/dri/renderD128")));
+        // No card*, no other dri entries.
+        let dri: Vec<_> = ops
+            .iter()
+            .filter(|o| o.target.starts_with("/dev/dri/"))
+            .map(|o| o.target.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(dri, vec!["/dev/dri/renderD128"]);
+        // Without GPU: no kfd, no dri at all.
+        let ops = plan(&p, &facts(), &[], &[]).unwrap();
+        assert!(find(&ops, "/dev/kfd").is_none());
+        assert!(ops.iter().all(|o| !o.target.starts_with("/dev/dri/")));
+    }
+
+    #[test]
     fn expected_targets_excludes_symlinks_and_is_exact() {
-        let ops = plan(&pol("/work/p"), &facts(), &[]).unwrap();
+        let ops = plan(&pol("/work/p"), &facts(), &[], &[]).unwrap();
         let exp = expected_targets(&ops);
         assert!(exp.contains(Path::new("/usr")));
         assert!(exp.contains(Path::new("/etc/hosts")));
@@ -1669,7 +1736,7 @@ mod tests {
     fn grant_dirs_are_plain_directories_and_lose_to_real_mounts() {
         let mut p = pol("/work/p");
         p.grantable_rw = vec!["/data/shared".into(), "/work/p".into()];
-        let ops = plan(&p, &facts(), &["/g/in".into()]).unwrap();
+        let ops = plan(&p, &facts(), &["/g/in".into()], &[]).unwrap();
         for d in ["/data/shared", "/g/in"] {
             assert_eq!(find(&ops, d).unwrap().kind, MountKind::EmptyDir, "{d}");
             assert!(!expected_targets(&ops).contains(Path::new(d)));
@@ -1683,7 +1750,7 @@ mod tests {
 
     #[test]
     fn etc_and_dev_tmpfs_are_sealed_read_only() {
-        let ops = plan(&pol("/work/p"), &facts(), &[]).unwrap();
+        let ops = plan(&pol("/work/p"), &facts(), &[], &[]).unwrap();
         for t in ["/etc", "/dev"] {
             assert!(
                 matches!(
@@ -1705,14 +1772,14 @@ mod tests {
     #[test]
     fn targets_below_a_symlink_are_rejected() {
         // /bin is a symlink in the test facts; a cwd below it must not plan.
-        let e = plan(&pol("/bin/proj"), &facts(), &[]).unwrap_err();
+        let e = plan(&pol("/bin/proj"), &facts(), &[], &[]).unwrap_err();
         assert!(matches!(e, PlanError::UnderSymlink { .. }), "{e}");
-        assert!(plan(&pol("/work/p"), &facts(), &[]).is_ok());
+        assert!(plan(&pol("/work/p"), &facts(), &[], &[]).is_ok());
     }
 
     #[test]
     fn mount_traits_describe_recursion_and_mode() {
-        let ops = plan(&pol("/work/p"), &facts(), &[]).unwrap();
+        let ops = plan(&pol("/work/p"), &facts(), &[], &[]).unwrap();
         let t = |p: &str| mount_traits(&find(&ops, p).unwrap().kind);
         assert_eq!(t("/usr"), (true, Some(true)));
         assert_eq!(t("/work/p"), (true, Some(false)));
@@ -1724,8 +1791,8 @@ mod tests {
     #[test]
     fn plan_is_deterministic() {
         assert_eq!(
-            plan(&pol("/work/p"), &facts(), &[]),
-            plan(&pol("/work/p"), &facts(), &[])
+            plan(&pol("/work/p"), &facts(), &[], &[]),
+            plan(&pol("/work/p"), &facts(), &[], &[])
         );
     }
 

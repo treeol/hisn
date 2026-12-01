@@ -96,7 +96,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
                 let uid = rustix::process::getuid().as_raw();
                 let gid = rustix::process::getgid().as_raw();
                 let facts = mounts::HostFacts::probe(&resolved, uid, gid, "user");
-                let plan = mounts::plan(&resolved, &facts, &[])?;
+                let plan = mounts::plan(&resolved, &facts, &[], &[])?;
                 let mut rows: Vec<Value> = plan
                     .iter()
                     .filter(|o| mounts::is_mount(&o.kind))
@@ -314,7 +314,7 @@ fn check_mount_plan(resolved: &policy::ResolvedPolicy) -> Result<()> {
     let uid = rustix::process::getuid().as_raw();
     let gid = rustix::process::getgid().as_raw();
     let facts = mounts::HostFacts::probe(resolved, uid, gid, "user");
-    mounts::plan(resolved, &facts, &[])?;
+    mounts::plan(resolved, &facts, &[], &[])?;
     Ok(())
 }
 
@@ -834,6 +834,15 @@ fn session_v2_json(
             None => Value::Null,
         }
     };
+    // 0.7.1 (ADR 0025): GPU passthrough state from the persisted
+    // gpu.json. Null when GPU is off (or the file is absent).
+    let gpu_json = match hisn::gpu::read_gpu_file(dir) {
+        Some(f) => json!({
+            "vendor": f.vendor,
+            "nodes": f.nodes,
+        }),
+        None => Value::Null,
+    };
     json!({
         "id": id,
         "dir": dir.display().to_string(),
@@ -873,6 +882,7 @@ fn session_v2_json(
         "lease": lease,
         "limits": limits_json,
         "usage": usage_json,
+        "gpu": gpu_json,
     })
 }
 

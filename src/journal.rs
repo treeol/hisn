@@ -625,6 +625,21 @@ impl Journal {
         );
     }
 
+    /// 0.7.1 (ADR 0025): one `gpu/attached` record at session
+    /// start, after the device checks pass and the bind is in
+    /// the mount plan. Vendor and node *names* only (never
+    /// paths). Best-effort.
+    pub fn gpu_attached(&self, vendor: &str, nodes: &[String]) {
+        let _ = self.append(
+            "gpu/attached",
+            None,
+            json!({
+                "vendor": vendor,
+                "nodes": nodes,
+            }),
+        );
+    }
+
     /// 0.7.0 (plan §4): one `limits/unavailable` record on the
     /// fail-closed path (post-`prepare()` only; pre-`prepare()`
     /// failures have no session dir and no journal). Best-effort.

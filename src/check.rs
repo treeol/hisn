@@ -714,6 +714,11 @@ pub fn capabilities() -> serde_json::Value {
         // side-effect freedom, and EXTERNAL-CALLERS.md documents the
         // difference between "implemented" and "usable".
         Capability::yes("session-limits"),
+        // 0.7.1 (ADR 0025): ROCm GPU passthrough. Same static
+        // binary fact: the code path exists; per-session device
+        // availability is fail-closed at session start
+        // (E_GPU_UNAVAILABLE), never a capabilities-time probe.
+        Capability::yes("gpu-rocm"),
     ];
     serde_json::json!({
         "schema": "hisn-capabilities/v1",
@@ -797,10 +802,11 @@ mod tests {
 
     #[test]
     fn capabilities_pin_feature_names_and_shape() {
-        // The 11 original feature names, plus the two 0.6.7 names
-        // and the 0.7.0 name, are public API: renaming or reordering
-        // one fails this test. The original 11 stay first, in order;
-        // the 0.7.0 `session-limits` is appended as #14.
+        // The 11 original feature names, plus the two 0.6.7 names,
+        // the 0.7.0 name and the 0.7.1 name, are public API:
+        // renaming or reordering one fails this test. The original
+        // 11 stay first, in order; `session-limits` is #14 and the
+        // 0.7.1 `gpu-rocm` is appended as #15.
         let v = capabilities();
         assert_eq!(v["schema"], "hisn-capabilities/v1");
         assert_eq!(
@@ -835,6 +841,7 @@ mod tests {
                 "journal-wait",
                 "caller-agent-socket",
                 "session-limits",
+                "gpu-rocm",
             ]
         );
         // every feature has available: bool; when false a reason is present

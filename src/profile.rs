@@ -128,6 +128,13 @@ pub struct Profile {
     /// an empty table is an error there (same style as `[rootfs]`).
     #[serde(default, rename = "limits")]
     pub limits: Option<LimitsConfig>,
+    /// ROCm GPU passthrough (0.7.1, ADR 0025): `[gpu]` table.
+    /// Validated in `surface_errors_into`; enabled GPU is a
+    /// `kernel-surface` risk with no ack mechanism (like
+    /// `[limits]` — read-only widening, not an irreversible
+    /// capability). No `risk_ack` field by design.
+    #[serde(default, rename = "gpu")]
+    pub gpu: Option<crate::gpu::GpuConfig>,
 }
 
 impl Profile {
@@ -278,6 +285,13 @@ impl Profile {
         // and `profile validate --json` cover it (plan §5).
         if let Some(limits) = &self.limits {
             for e in validate_limits_config(limits) {
+                push(e);
+            }
+        }
+        // [gpu] (0.7.1, ADR 0025): validated here so both the
+        // text path and `profile validate --json` cover it.
+        if let Some(gpu) = &self.gpu {
+            for e in crate::gpu::validate_gpu_config(gpu) {
                 push(e);
             }
         }
@@ -1073,6 +1087,28 @@ pub fn compute_risks(profile: &Profile) -> Vec<RiskEntry> {
             description: label_desc,
         });
     }
+    // 0.7.1 (ADR 0025): [gpu] enabled → KernelSurface, the same
+    // label class as [limits] (read-only widening of kernel
+    // surface, no ack mechanism — GPU is exposed only when
+    // requested, never by default, and fail-closed).
+    if let Some(g) = &profile.gpu
+        && g.enabled
+    {
+        entries.push(RiskEntry {
+            capability: "gpu:rocm".into(),
+            label: RiskLabel::KernelSurface,
+            description: format!(
+                "the session gets ROCm compute devices (/dev/kfd + {}); \
+                 kernel driver ioctls on those nodes are in scope",
+                match &g.render_nodes {
+                    Some(nodes) if !nodes.is_empty() => {
+                        format!("the render nodes {}", nodes.join(", "))
+                    }
+                    _ => "all render nodes present on the host".to_string(),
+                }
+            ),
+        });
+    }
     // 0.3.2: [ssh] agent → Signing (the session can sign with the listed keys).
     if let Some(s) = &profile.ssh
         && s.agent
@@ -1236,6 +1272,7 @@ pub fn explain(spec: Option<&str>) -> Result<Value> {
             host_services: Vec::new(),
             docker: None,
             limits: None,
+            gpu: None,
         },
     };
     let risks = compute_risks(&profile);
@@ -1273,6 +1310,20 @@ pub fn explain(spec: Option<&str>) -> Result<Value> {
     // Shows the *effective* values (post-merge, in canonical
     // units), not the raw config: e.g. a profile with only
     // `memory = "512M"` has effective swap 0.
+    // [gpu] (0.7.1, ADR 0025): one note naming the effective GPU
+    // request, like the [limits] note below. Additive string in
+    // the existing `notes` array — no schema change.
+    if let Some(gpu) = &profile.gpu
+        && gpu.enabled
+    {
+        notes.push(format!(
+            "gpu: vendor=rocm render_nodes={} (fail-closed: a session that cannot expose the GPU does not start)",
+            match &gpu.render_nodes {
+                Some(nodes) if !nodes.is_empty() => nodes.join(","),
+                _ => "all renderD* present".to_string(),
+            }
+        ));
+    }
     if let Some(limits) = &profile.limits {
         let effective =
             crate::limits::merge_limits(Some(limits), &crate::limits::CliLimits::default());
@@ -1332,7 +1383,7 @@ fn finish_validate(path: &Path, profile: Profile) -> Result<ResolvedPolicy> {
     let uid = rustix::process::getuid().as_raw();
     let gid = rustix::process::getgid().as_raw();
     let facts = crate::mounts::HostFacts::probe(&resolved, uid, gid, "user");
-    crate::mounts::plan(&resolved, &facts, &[]).map_err(|e| anyhow!("mount plan: {e}"))?;
+    crate::mounts::plan(&resolved, &facts, &[], &[]).map_err(|e| anyhow!("mount plan: {e}"))?;
     Ok(resolved)
 }
 
@@ -1424,7 +1475,7 @@ pub fn validate_json(path: Option<&Path>) -> (bool, Value) {
         let uid = rustix::process::getuid().as_raw();
         let gid = rustix::process::getgid().as_raw();
         let facts = crate::mounts::HostFacts::probe(&resolved, uid, gid, "user");
-        crate::mounts::plan(&resolved, &facts, &[]).map_err(|e| anyhow!("mount plan: {e}"))?;
+        crate::mounts::plan(&resolved, &facts, &[], &[]).map_err(|e| anyhow!("mount plan: {e}"))?;
         Ok::<(), anyhow::Error>(())
     })();
     if let Err(e) = finish {

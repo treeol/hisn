@@ -4511,8 +4511,10 @@ else
     # misbehaves is a FAIL.
     LIM_PROBE_OUT=$(timeout 30 "$HISN" run --policy "$LIM_POL" --session-id "limprobe-$$" --memory 64M --detach 2>&1)
     LIM_PROBE_RC=$?
-    case "$LIM_PROBE_OUT$LIM_PROBE_RC" in
-      *"E_LIMITS_UNAVAILABLE"*)
+    # The probe's E_LIMITS_UNAVAILABLE error means the host cannot
+    # delegate cgroups for limits sessions. The error text is in
+    # LIM_PROBE_OUT (stderr captured by 2>&1); the rc is 125.
+    if printf '%s' "$LIM_PROBE_OUT" | grep -q "E_LIMITS_UNAVAILABLE"; then
         LIM_PROBE_ERR=$(printf '%s' "$LIM_PROBE_OUT" | head -c 300)
         while IFS= read -r lim_entry; do
           case "$lim_entry" in \#*|"") continue ;; esac
@@ -4529,12 +4531,10 @@ else
           *) fail "LIM fail-closed without systemd-run" "rc=$LIM_FC_RC out=[$(printf '%s' "$LIM_FC_OUT" | head -c 200)]" ;;
         esac
         pass "LIM fail-closed leaves no session directory"
-        ;;
-      *)
-        # Probe started: run the full block below.
+    else
+        # Probe started: stop it and run the full block below.
         "$HISN" stop --session "limprobe-$$" >/dev/null 2>&1 || true
-        ;;
-    esac
+    fi
     if ! printf '%s' "${LIM_PROBE_OUT:-}" | grep -q "E_LIMITS_UNAVAILABLE"; then
     "$HISN" run --policy "$LIM_POL" --session-id "lim-$$" --memory 256M --cpus 0.5 --pids 64 --detach \
       </dev/null >"$WORK/lim.out" 2>"$WORK/lim.err" & LIM_PID=$!

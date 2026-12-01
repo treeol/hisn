@@ -86,10 +86,20 @@ an architecture change.
 
 hisn exposes the device nodes only. ROCm userspace (`libhsa-runtime`,
 `rocminfo`, …) comes from the session rootfs or a read-only mount the
-user configures. The sandbox has no `/sys` (0.7.0), so userspace that
-needs host sysfs topology must get it another way; that is a known
-limitation, not a silent gap — the smoke script reports whether
-`rocminfo` is present in the sandbox.
+user configures. A GPU-enabled session also exposes a narrow,
+read-only sysfs view (Block 3, verdict b, as diagnosed by strace on
+the GPU host): the kfd topology tree only
+(`/sys/devices/virtual/kfd/kfd/topology`, at both its real path and
+its `/sys/class/kfd` spelling), the CPU cache topology
+(`/sys/devices/system/cpu` and `/sys/devices/system/node`, the
+`node/<n>/cpu<N>/cache` subtrees libhsakmt reads), and per-node
+`/sys/class/drm/renderD*` entries (whose PCI dir is resolved for
+validation only — it is never bound, so `<pci>/drm` and its `card*`
+are never exposed). The `proc/` subtree that lists host PIDs using
+KFD, the whole `/sys/devices/virtual/kfd`, `/sys/bus/pci`, and the
+full CPU/node trees are never bound. Without `--gpu` there is no
+`/sys` at all, exactly as in 0.7.0. The smoke script reports
+whether `rocminfo` is present in the sandbox and its gfx line count.
 
 ## Accepted new reach
 

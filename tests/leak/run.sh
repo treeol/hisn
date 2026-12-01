@@ -4598,14 +4598,14 @@ else
         GPU_DEVCHAR=$(printf '%s\n' "$GPU_MI" | awk '$5 ~ /^\/sys\/dev\/char\/226:[0-9]+\/device\/drm$/ {print $5}')
         GPU_EXPECT="$GPU_EXPECT $GPU_NODES $GPU_DEVCHAR"
         GPU_EXPECT=$(printf '%s\n' $GPU_EXPECT | sort -u | tr '\n' ' ')
-        GPU_SORTED_EXPECT=$(printf '%s\n' $GPU_EXPECT | sort)
+        GPU_SORTED_EXPECT=$(printf '%s' "$GPU_EXPECT" | tr ' ' '\n' | sort)
         GPU_SORTED_GOT=$(printf '%s\n' "$GPU_MI" | awk '$5 ~ /^\/sys\// {print $5}' | sort -u)
         GPU_MI_OK=1; GPU_MI_MSG=""
         if [ "$GPU_SORTED_GOT" != "$GPU_SORTED_EXPECT" ]; then
           GPU_MI_OK=0; GPU_MI_MSG="got=[$GPU_SORTED_GOT] expect=[$GPU_SORTED_EXPECT]"
         else
           for exp in $GPU_EXPECT; do
-            mline=$(printf '%s\n' "$GPU_MI" | grep " $exp " || true)
+            mline=$(printf '%s\n' "$GPU_MI" | awk -v t="$exp" '$5 == t')
             case "$mline" in
               *",ro,"*|*",ro "*) : ;;
               *) GPU_MI_OK=0; GPU_MI_MSG="NOT_RO:$exp:$mline" ;;

@@ -218,14 +218,15 @@ if [ "$GPU" = 1 ]; then
   DEVCHAR_MOUNTS=$(printf '%s\n' "$MI" | awk '$5 ~ /^\/sys\/dev\/char\/226:[0-9]+\/device\/drm$/ {print $5}')
   GPU_EXPECT="$GPU_EXPECT $DEVCHAR_MOUNTS"
   GPU_EXPECT=$(printf '%s\n' $GPU_EXPECT | sort -u)
-  SORTED_EXPECT=$(printf '%s\n' $GPU_EXPECT | sort)
+  GPU_EXPECT=$(printf '%s' "$GPU_EXPECT" | tr '\n' ' ')
+  SORTED_EXPECT=$(printf '%s' "$GPU_EXPECT" | tr ' ' '\n' | sort)
   SORTED_GOT=$(printf '%s\n' "$MI" | awk '$5 ~ /^\/sys\// {print $5}' | sort -u)
   MI_OK=1; MI_MSG=""
   if [ "$SORTED_GOT" != "$SORTED_EXPECT" ]; then
     MI_OK=0; MI_MSG="got=[$SORTED_GOT] expect=[$SORTED_EXPECT]"
   else
     for exp in $GPU_EXPECT; do
-      mline=$(printf '%s\n' "$MI" | grep " $exp " || true)
+      mline=$(printf '%s\n' "$MI" | awk -v t="$exp" '$5 == t')
       case "$mline" in
         *",ro,"*|*",ro "*) : ;;
         *) MI_OK=0; MI_MSG="NOT_RO:$exp:$mline" ;;
@@ -233,7 +234,7 @@ if [ "$GPU" = 1 ]; then
     done
   fi
   for exp in $GPU_EXPECT; do
-    mline=$(printf '%s\n' "$MI" | grep " $exp " || true)
+    mline=$(printf '%s\n' "$MI" | awk -v t="$exp" '$5 == t')
     say "mountinfo: $mline"
   done
   if [ "$MI_OK" = 1 ]; then

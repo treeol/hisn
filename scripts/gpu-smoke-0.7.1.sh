@@ -50,12 +50,13 @@ ok "build into target/"
 # Static probe (the open() check must not depend on python3 in the
 # sandbox). Same build as the leak suite (Makefile leaktest). The
 # static glibc sysroot lives in tools/ next to the tree (removed
-# from git, untracked); prefer the in-tree one, fall back to a
-# sibling checkout's tools/bin/cc when the tree has none.
+# from git, untracked); prefer the in-tree one, fall back to the
+# user-local sibling checkout at $HOME/hisn-ci/tools/bin/cc.
+mkdir -p "$ROOT/target/probe"
 if [ -x "$ROOT/tools/bin/cc" ]; then
   export PATH="$ROOT/tools/bin:$PATH"
-elif [ -x "$ROOT/../hisn-ci/tools/bin/cc" ]; then
-  export PATH="$ROOT/../hisn-ci/tools/bin:$PATH"
+elif [ -x "$HOME/hisn-ci/tools/bin/cc" ]; then
+  export PATH="$HOME/hisn-ci/tools/bin:$PATH"
 fi
 if ! RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --example leakprobe \
     --target "$PROBE_TARGET" --target-dir "$ROOT/target/probe" 2>>"$ROOT/target/gpu-smoke-build.log"; then

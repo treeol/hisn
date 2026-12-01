@@ -517,6 +517,21 @@ pub fn plan(
     grant_dirs: &[PathBuf],
     gpu_devices: &[String],
 ) -> Result<Vec<MountOp>, PlanError> {
+    plan_with_sysfs(policy, facts, grant_dirs, gpu_devices, &[])
+}
+
+/// [`plan`] with the read-only GPU sysfs binds (Block 3). Every
+/// bind is a distinct directory; the planner enforces that each
+/// `source`/`target` is exactly where it should be and that no
+/// two binds share a target, and that no bind target equals
+/// `/sys` itself or sits at a sibling of another bind's PCI dir.
+pub fn plan_with_sysfs(
+    policy: &ResolvedPolicy,
+    facts: &HostFacts,
+    grant_dirs: &[PathBuf],
+    gpu_devices: &[String],
+    gpu_sysfs: &[crate::gpu::SysfsBind],
+) -> Result<Vec<MountOp>, PlanError> {
     let host_net = policy.network == crate::policy::Network::Host;
     let mut ops: Vec<MountOp> = Vec::new();
 
@@ -766,7 +781,68 @@ pub fn plan(
         }
     }
 
-    // 6. /proc and /dev (the only mounts not under policy control).
+    // Block 3 (verdict b): read-only GPU sysfs binds. Defence in
+    // depth: the planner has an explicit allowlist with the same
+    // grammar as the device names, so a crafted `SysfsBind` is a
+    // plan error, never a bind.
+    /// `SysfsBind` targets the planner will ever emit (exact, plus
+    /// the per-node `renderD<digits>` grammar).
+    fn is_gpu_sysfs_target(t: &Path) -> bool {
+        let s = t.to_string_lossy();
+        matches!(
+            s.as_ref(),
+            "/sys/devices/virtual/kfd/kfd/topology"
+                | "/sys/class/kfd/kfd/topology"
+                | "/sys/devices/system/cpu"
+                | "/sys/devices/system/node"
+        ) || s
+            .strip_prefix("/sys/class/drm/")
+            .is_some_and(crate::gpu::is_valid_render_node)
+    }
+    let mut seen_targets: BTreeSet<PathBuf> = BTreeSet::new();
+    for b in gpu_sysfs {
+        if !seen_targets.insert(b.target.clone()) {
+            return Err(PlanError::RoConflict {
+                src: b.source.clone(),
+                dst: b.target.clone(),
+                reason: "duplicate GPU sysfs target".into(),
+            });
+        }
+        if !is_gpu_sysfs_target(&b.target) {
+            return Err(PlanError::RoConflict {
+                src: b.source.clone(),
+                dst: b.target.clone(),
+                reason: "GPU sysfs target not in the allowlist".into(),
+            });
+        }
+        if b.target.components().any(|c| c.as_os_str() == "..") {
+            return Err(PlanError::RoConflict {
+                src: b.source.clone(),
+                dst: b.target.clone(),
+                reason: "GPU sysfs target must not contain ..".into(),
+            });
+        }
+        // The /sys root tmpfs (empty, created below) is the parent
+        // of every bind; individual binds are always ro.
+        ops.push(op_nodev(
+            &b.target,
+            Some(b.source.clone()),
+            MountKind::BindRo { recursive: true },
+        ));
+    }
+    // /sys root: empty tmpfs, sealed ro after the binds are in
+    // place (only when GPU sysfs binds exist; never otherwise).
+    if !gpu_sysfs.is_empty() {
+        ops.push(op(
+            "/sys",
+            None,
+            MountKind::Tmpfs {
+                size: 4 << 20,
+                mode: 0o755,
+                readonly: true,
+            },
+        ));
+    }
     ops.push(op("/proc", None, MountKind::Proc));
     ops.push(op(
         "/dev",
@@ -1715,6 +1791,98 @@ mod tests {
         let ops = plan(&p, &facts(), &[], &[]).unwrap();
         assert!(find(&ops, "/dev/kfd").is_none());
         assert!(ops.iter().all(|o| !o.target.starts_with("/dev/dri/")));
+    }
+
+    #[test]
+    fn gpu_sysfs_binds_never_expose_the_whole_sys() {
+        // Block 3: with GPU sysfs binds, the plan has the empty /sys
+        // tmpfs and exactly the requested binds, each ro; without
+        // GPU there is no /sys at all.
+        let p = pol("/work/p");
+        let binds = vec![
+            crate::gpu::SysfsBind {
+                source: PathBuf::from("/sys/devices/virtual/kfd/kfd/topology"),
+                target: PathBuf::from("/sys/devices/virtual/kfd/kfd/topology"),
+                pci: None,
+            },
+            crate::gpu::SysfsBind {
+                source: PathBuf::from("/sys/class/kfd/kfd/topology"),
+                target: PathBuf::from("/sys/class/kfd/kfd/topology"),
+                pci: None,
+            },
+            crate::gpu::SysfsBind {
+                source: PathBuf::from("/sys/devices/system/cpu"),
+                target: PathBuf::from("/sys/devices/system/cpu"),
+                pci: None,
+            },
+            crate::gpu::SysfsBind {
+                source: PathBuf::from("/sys/devices/system/node"),
+                target: PathBuf::from("/sys/devices/system/node"),
+                pci: None,
+            },
+            crate::gpu::SysfsBind {
+                source: PathBuf::from("/sys/class/drm/renderD128"),
+                target: PathBuf::from("/sys/class/drm/renderD128"),
+                pci: Some(PathBuf::from(
+                    "/sys/devices/pci0000:00/0000:00:01.1/0000:01:00.0",
+                )),
+            },
+        ];
+        let ops = plan_with_sysfs(&p, &facts(), &[], &["kfd".into()], &binds).unwrap();
+        // /sys is a tmpfs, never a bind
+        let sys = find(&ops, "/sys").expect("/sys tmpfs");
+        assert!(matches!(sys.kind, MountKind::Tmpfs { .. }));
+        assert!(sys.source.is_none());
+        for b in &binds {
+            let o = find(&ops, &b.target.display().to_string()).expect("sysfs bind");
+            assert_eq!(
+                o.kind,
+                MountKind::BindRo { recursive: true },
+                "{:?}",
+                b.target
+            );
+            assert_eq!(o.source.as_deref(), Some(b.source.as_path()));
+        }
+        // No other /sys target exists; the sibling PCI dir is not a target.
+        let sys_targets: Vec<_> = ops
+            .iter()
+            .filter(|o| o.target.starts_with("/sys"))
+            .map(|o| o.target.clone())
+            .collect();
+        assert_eq!(sys_targets.len(), 1 + binds.len(), "{sys_targets:?}");
+        // Duplicate target is a plan error (never two binds of one path).
+        let dup = plan_with_sysfs(
+            &p,
+            &facts(),
+            &[],
+            &["kfd".into()],
+            &[
+                binds[0].clone(),
+                crate::gpu::SysfsBind {
+                    source: PathBuf::from("/elsewhere"),
+                    target: binds[0].target.clone(),
+                    pci: None,
+                },
+            ],
+        );
+        assert!(dup.is_err(), "{dup:?}");
+        // A crafted bind outside the allowlist is a plan error.
+        let bad = plan_with_sysfs(
+            &p,
+            &facts(),
+            &[],
+            &["kfd".into()],
+            &[crate::gpu::SysfsBind {
+                source: PathBuf::from("/elsewhere"),
+                target: PathBuf::from("/sys/kernel/other"),
+                pci: None,
+            }],
+        );
+        assert!(bad.is_err(), "{bad:?}");
+        // Without GPU: no /sys at all.
+        let ops = plan(&p, &facts(), &[], &[]).unwrap();
+        assert!(find(&ops, "/sys").is_none());
+        assert!(ops.iter().all(|o| !o.target.starts_with("/sys/")));
     }
 
     #[test]

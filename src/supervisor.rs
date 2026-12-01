@@ -4743,7 +4743,25 @@ fn run_supervisor_inner(
         .filter(|(_, m)| *m == Mode::Rw)
         .map(|(p, _)| PathBuf::from(p))
         .collect();
-    let plan = mounts::plan(&policy, &facts, &grant_dirs, &gpu_devices).context("mount plan")?;
+    // Block 3 (verdict b): read-only GPU sysfs binds, resolved
+    // from the host sysfs against the already-checked node names
+    // (derived from `gpu_devices`, never re-enumerated: a hotplug
+    // between the device check and sysfs resolution must not
+    // diverge `/dev` and `/sys`). Fail-closed as
+    // E_GPU_UNAVAILABLE, before any session state.
+    let gpu_sysfs: Vec<crate::gpu::SysfsBind> = match &prep.gpu {
+        Some(req) => {
+            let nodes: Vec<String> = gpu_devices
+                .iter()
+                .filter_map(|n| n.strip_prefix("dri/").map(|s| s.to_string()))
+                .collect();
+            crate::gpu::resolve_sysfs_binds(req, &nodes)
+                .map_err(|e| anyhow!("{}: {}", crate::gpu::E_GPU_UNAVAILABLE, e))?
+        }
+        None => Vec::new(),
+    };
+    let plan = mounts::plan_with_sysfs(&policy, &facts, &grant_dirs, &gpu_devices, &gpu_sysfs)
+        .context("mount plan")?;
 
     let id = match &args.session_id {
         Some(i) if is_valid_session_id(i) => i.clone(),

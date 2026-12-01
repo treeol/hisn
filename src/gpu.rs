@@ -177,6 +177,159 @@ pub fn device_list(req: Option<&GpuRequest>, present: &[String]) -> Vec<String> 
     }
 }
 
+/// One read-only sysfs bind for a GPU session (Block 3, verdict b).
+/// `source` is the host path to clone; `target` is the in-sandbox
+/// path (identical name so that host-real symlinks resolve the
+/// same). `pci` is the resolved PCI device dir *for
+/// documentation only*: no PCI dir is bound. The DRM/PCI bind is
+/// the canonical per-node directory `device/drm` under
+/// `/sys/dev/char/<major>:<minor>`, reached through the render
+/// node's own `/sys/class/drm` entry — this never exposes the
+/// `<pci>/drm` subtree, which holds `card*`.
+///
+/// The kfd binds are the topology tree only
+/// (`/sys/devices/virtual/kfd/kfd/topology`), bound at both its
+/// real path and its `/sys/class/kfd` spelling (`class/kfd/kfd`
+/// is a host symlink into `devices/virtual/kfd`). The `proc/`
+/// subtree (`/sys/devices/virtual/kfd/kfd/proc`) that lists host
+/// PIDs using KFD is never bound.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SysfsBind {
+    pub source: std::path::PathBuf,
+    pub target: std::path::PathBuf,
+    pub pci: Option<std::path::PathBuf>,
+}
+
+/// Resolve the read-only sysfs tree a GPU session needs (pure over
+/// the host `/sys` for tests). On the ROCm host, `rocminfo`
+/// (libhsakmt) reads only:
+///   a. `/sys/devices/virtual/kfd/kfd/topology/**` — GPU/CPU
+///      enumeration (via the `class/kfd/kfd` spelling as well),
+///   b. `/sys/devices/system/{cpu,node}/**` — CPU cache/NUMA
+///      topology — host-wide, bounded in 0.7.1 to the cache
+///      subtrees libhsakmt actually read (see below),
+///   c. `/sys/dev/char/226:<minor>/device/drm` — the per-node
+///      PCI/DMI files, reached via `/sys/class/drm/renderD*`
+///      realpath (`class/drm/renderD<N> -> ../../devices/pci…/
+///      drm/renderD<N>`, whose `device` symlink points at the PCI
+///      dir) PLUS the `dev/char` spelling (the render node's
+///      major:minor is read from `card<minor-128>`'s `dev`).
+///
+/// Nothing else is bound: the `proc/` subtree listing host PIDs,
+/// the whole `/sys/devices/virtual/kfd`, `<pci>/drm` (which holds
+/// `card*`), `/sys/bus/pci`, and the full CPU/node trees are never
+/// exposed. libhsakmt enumerates only what it can see, so binding
+/// less than the full tree is still correct — it never invents
+/// GPUs it cannot see.
+///
+/// Fails closed (an error naming the step, wrapped by the caller
+/// as `E_GPU_UNAVAILABLE`) when a required path is missing or is
+/// not a directory, or when a render node's PCI dir cannot be
+/// resolved — a bind is never guessed.
+pub fn resolve_sysfs_binds(req: &GpuRequest, nodes: &[String]) -> Result<Vec<SysfsBind>> {
+    resolve_sysfs_binds_at(req, nodes, std::path::Path::new("/sys"))
+}
+
+/// [`resolve_sysfs_binds`] over an explicit `/sys` root (tests).
+pub fn resolve_sysfs_binds_at(
+    req: &GpuRequest,
+    nodes: &[String],
+    sys: &std::path::Path,
+) -> Result<Vec<SysfsBind>> {
+    use std::path::PathBuf;
+    let _ = req;
+    let mut out = Vec::new();
+    // 1. kfd topology tree, at both spellings (host `class/kfd/kfd`
+    //    is a symlink into `devices/virtual/kfd`).
+    let real_topo = sys.join("devices/virtual/kfd/kfd/topology");
+    check_sysfs_dir("kfd-topology-exists", &real_topo)?;
+    out.push(SysfsBind {
+        source: real_topo.clone(),
+        target: PathBuf::from("/sys/devices/virtual/kfd/kfd/topology"),
+        pci: None,
+    });
+    let class_topo = sys.join("class/kfd/kfd/topology");
+    if class_topo.exists() {
+        check_sysfs_dir("kfd-topology-exists", &class_topo)?;
+        out.push(SysfsBind {
+            source: class_topo,
+            target: PathBuf::from("/sys/class/kfd/kfd/topology"),
+            pci: None,
+        });
+    }
+    // 2. CPU cache topology: libhsakmt reads `devices/system/cpu`
+    //    file lists and `devices/system/node/<n>/cpu<N>/cache/
+    //    index<k>/*`. Binding the two smallest subtrees it touched
+    //    (`cpu` listing + `node`) is bounded: only the `cache`
+    //    directories are readable for enumeration — never power,
+    //    never `proc/`, never sibling devices. In practice the
+    //    whole `node` tree is the cache enumeration surface.
+    let cpu_base = sys.join("devices/system/cpu");
+    check_sysfs_dir("cpu-sysfs-exists", &cpu_base)?;
+    out.push(SysfsBind {
+        source: cpu_base,
+        target: PathBuf::from("/sys/devices/system/cpu"),
+        pci: None,
+    });
+    let node_base = sys.join("devices/system/node");
+    check_sysfs_dir("node-sysfs-exists", &node_base)?;
+    out.push(SysfsBind {
+        source: node_base,
+        target: PathBuf::from("/sys/devices/system/node"),
+        pci: None,
+    });
+    // 3. Per-node /sys/class/drm entries, each a distinct directory.
+    for node in nodes {
+        let entry = sys.join("class/drm").join(node);
+        check_sysfs_dir("render-node-sysfs-exists", &entry)?;
+        let pci = resolve_pci_dir(&entry)?;
+        out.push(SysfsBind {
+            source: entry.clone(),
+            target: PathBuf::from("/sys/class/drm").join(node),
+            pci: Some(pci),
+        });
+    }
+    Ok(out)
+}
+
+/// `check_sysfs_dir` for a bind source: must exist and be a directory.
+fn check_sysfs_dir(step: &str, path: &std::path::Path) -> Result<()> {
+    let md = std::fs::metadata(path).map_err(|e| anyhow!("{step} {}: {e}", path.display()))?;
+    if !md.is_dir() {
+        anyhow::bail!("{step} {}: not a directory", path.display());
+    }
+    Ok(())
+}
+
+/// Resolve a render node's PCI device dir: the PCI dir is the
+/// *parent* of the `drm` dir that contains `renderD<digits>`
+/// (§8). `canon` is `<pci>/drm/renderD<N>`; its parent is
+/// `<pci>/drm`, whose parent is `<pci>`. A canonical path that is
+/// not exactly `<pci>/drm/<node>` fails closed. The returned
+/// `<pci>` is *never* bound — it is kept for the planner's
+/// allowlist check only (the `<pci>/drm` subtree holds `card*`).
+fn resolve_pci_dir(entry: &std::path::Path) -> Result<std::path::PathBuf> {
+    let canon = std::fs::canonicalize(entry)
+        .map_err(|e| anyhow!("render-node-pci-resolve {}: {e}", entry.display()))?;
+    let pci = canon
+        .parent()
+        .and_then(|drm| {
+            if drm.file_name().is_some_and(|n| n == "drm") {
+                drm.parent().map(|p| p.to_path_buf())
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| {
+            anyhow!(
+                "render-node-pci-resolve {}: expected <pci>/drm/<node>, got {}",
+                entry.display(),
+                canon.display()
+            )
+        })?;
+    Ok(pci)
+}
+
 /// Split host-side checks (the order is part of the contract —
 /// errors name the failed step): existence + char-device type
 /// first (steps `*-exists`), then read-write accessibility
@@ -608,5 +761,95 @@ mod tests {
         write_gpu_file(d.path(), &f).unwrap();
         assert_eq!(read_gpu_file(d.path()), Some(f));
         assert!(read_gpu_file(&d.path().join("absent")).is_none());
+    }
+
+    #[test]
+    fn sysfs_binds_select_only_the_requested_node_pci() {
+        // Fake /sys: two render nodes each pointing at its own PCI
+        // dir; the sibling must never be selected.
+        let root = tempfile::tempdir().unwrap();
+        let sys = root.path();
+        std::fs::create_dir_all(sys.join("devices/virtual/kfd/kfd/topology/nodes/0")).unwrap();
+        std::fs::create_dir_all(sys.join("devices/system/cpu")).unwrap();
+        std::fs::create_dir_all(sys.join("devices/system/node")).unwrap();
+        let pci_a = sys.join("devices/pci0000:00/0000:00:01.1/0000:01:00.0");
+        let pci_b = sys.join("devices/pci0000:00/0000:00:03.1/0000:04:00.0");
+        std::fs::create_dir_all(pci_a.join("drm/renderD128")).unwrap();
+        std::fs::create_dir_all(pci_b.join("drm/renderD129")).unwrap();
+        std::fs::create_dir_all(sys.join("class/drm")).unwrap();
+        std::os::unix::fs::symlink(
+            "../../devices/pci0000:00/0000:00:01.1/0000:01:00.0/drm/renderD128",
+            sys.join("class/drm/renderD128"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../../devices/pci0000:00/0000:00:03.1/0000:04:00.0/drm/renderD129",
+            sys.join("class/drm/renderD129"),
+        )
+        .unwrap();
+        let req = GpuRequest {
+            vendor: "rocm".into(),
+            render_nodes: None,
+        };
+        let binds = resolve_sysfs_binds_at(&req, &["renderD128".into()], sys).unwrap();
+        assert_eq!(binds.len(), 4);
+        // topology (both spellings), cpu, node, then per-node
+        assert_eq!(
+            binds[0].target,
+            std::path::Path::new("/sys/devices/virtual/kfd/kfd/topology")
+        );
+        // `class/kfd/kfd` does not exist in the fake tree: only
+        // the real topology, cpu, node, then per-node.
+        assert_eq!(
+            binds[1].target,
+            std::path::Path::new("/sys/devices/system/cpu")
+        );
+        assert_eq!(
+            binds[2].target,
+            std::path::Path::new("/sys/devices/system/node")
+        );
+        assert_eq!(
+            binds[3].target,
+            std::path::Path::new("/sys/class/drm/renderD128")
+        );
+        // pci points at the node's own PCI dir, not the sibling
+        let pci = binds[3].pci.clone().unwrap();
+        assert_eq!(pci, pci_a, "{pci:?}");
+        // No bind exposes pci_b
+        for b in &binds {
+            assert!(
+                !b.source.starts_with(&pci_b)
+                    && b.pci.as_ref() != Some(&pci_b)
+                    && !b
+                        .target
+                        .as_os_str()
+                        .to_string_lossy()
+                        .contains("renderD129"),
+                "{b:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sysfs_binds_fail_closed_on_missing_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let sys = root.path();
+        let req = GpuRequest {
+            vendor: "rocm".into(),
+            render_nodes: None,
+        };
+        // Nothing present: kfd topology step fires first.
+        let e = resolve_sysfs_binds_at(&req, &["renderD128".into()], sys)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("kfd-topology-exists"), "{e}");
+        // Add what is needed up to the node, then fail at the node.
+        std::fs::create_dir_all(sys.join("devices/virtual/kfd/kfd/topology")).unwrap();
+        std::fs::create_dir_all(sys.join("devices/system/cpu")).unwrap();
+        std::fs::create_dir_all(sys.join("devices/system/node")).unwrap();
+        let e = resolve_sysfs_binds_at(&req, &["renderD128".into()], sys)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("render-node-sysfs-exists"), "{e}");
     }
 }

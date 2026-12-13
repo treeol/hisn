@@ -43,6 +43,33 @@ err := cmd.Run()                // *exec.ExitError.ExitCode() == command's code
   the audit log and in `hisn ls --json` `clients[]`. The `hisn-ls/v2` schema,
   the `sessioninfo` op, exit codes and observer rules are described once in
   [sessions.md](sessions.md#driving-hisn-from-a-program).
+* **Trusted policy only:** `hisn run --policy <path>` (like `--profile <path>`
+  and `$HISN_PROFILES`) must live outside the process cwd, `session.cwd`, any
+  rw grant, `mounts.rw`, and persistent home (`E_PROFILE_UNTRUSTED` when the
+  canonicalized file lies under one of those; see `docs/EXTERNAL-CALLERS.md`).
+  Keep Wakil's policy files outside the agent-visible tree.
+* **Scoped listing:** `hisn ls --runtime-root <DIR>` (and
+  `hisn ls --prune --runtime-root <DIR>`) scopes `ls` / `ls --prune` to
+  Wakil's runtime root — listing, `--session` lookup, and pruning touch only
+  that single validated `0700` directory (non-creating if absent), skipping
+  cross-root `registry::repair` and `limits::cleanup_stale`.
+* **Immediate name release:** `hisn stop` (and idle-expiry stop) and stale
+  `hisn kill` release the session's name from `/tmp/hisn-<uid>/names.json`
+  immediately (`stop` still retains the `<session-id>` directory
+  until `hisn ls --prune`), so no `<name>-<gen>` suffix workaround is
+  needed to reuse a session name after `stop`.
+* **Instance-bound lifecycle:** `hisn kill --session <S> --incarnation <INC>`
+  and `hisn stop --session <S> --incarnation <INC>` (requires
+  `PROTOCOL_REVISION = 5`) resolve the session directory once and verify the
+  live incarnation before mutating state, preventing TOCTOU races on
+  recycled session names; a mismatch returns `E_INCARNATION_MISMATCH`.
+  `sessioninfo` also carries additive liveness fields: `active_exec_count`,
+  `oldest_exec_age_s` (or `null`), and `supervisor_uptime_s`, plus
+  `started_epoch_s` / `age_s` on detached exec entries.
+* **In-sandbox runtime dir:** hisn mounts a private `0700`, `64 MiB` tmpfs at
+  `/run/hisn/runtime` inside the sandbox and sets
+  `XDG_RUNTIME_DIR=/run/hisn/runtime` (computed, not overridable), so
+  in-sandbox tools can create directories and bind UNIX domain sockets there.
 * Cancellation: `ctx` cancel → SIGTERM to `hisn`, which forwards to the
   command's process group; after a grace period `hisn kill --session ID
   --signal KILL`.
@@ -92,12 +119,21 @@ agent-visible cwd by default. Recommended layout:
 (Open point: "grant over mask" is the one place R3 is relaxed; see
 OPEN-POINTS.)
 
+With `mounts.strict_masks = true`, session startup fails closed with
+`E_MASK_ABSENT` if any `mounts.mask` entry under a writable tree does not
+exist on the host (default `false` warns and skips). For private
+background-writer workspace copies, because `SECCOMP_RET_USER_NOTIF` does
+not intercept file creation syscalls, Wakil must either
+pre-seed placeholder files for masked paths in the private copy with
+`mounts.strict_masks = true`, or pair hisn masks with caller-side
+post-copy rejection for paths that did not exist on the host at start.
+
 ## 4. Contract tests Wakil should add
 
 * start a session, `hisn grant` a temp dir ro, assert write → `EROFS`;
 * revoke, assert path → `ENOENT`;
-* session end → no `hisn` process, no session dir, no residual mounts in the
-  host `/proc/self/mountinfo` diff.
+* normal session end or `hisn kill` → no `hisn` process, no session dir, no residual mounts in the
+  host `/proc/self/mountinfo` diff (`hisn stop` retains the session dir until `hisn ls --prune`).
 
 ## 5. In-sandbox services (`[[services]]`, 0.3)
 

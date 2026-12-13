@@ -42,6 +42,30 @@ hisn stop --session seat-a --json
   `signal-failed`, `timeout` (exit 1, error object on stderr, code
   `E_STOP_<OUTCOME>`). A stop that cannot even find the session (unknown name
   or id) exits 125 with the generic code `E_STOP`.
+- **`ls --runtime-root <DIR>`:** `hisn ls --runtime-root <DIR>` and
+  `hisn ls --prune --runtime-root <DIR>` restrict listing, `--session`
+  lookup, and pruning to that single validated `0700` runtime root
+  directory (non-creating if absent). This scoped path skips cross-root
+  `registry::repair` (instead releasing only the pruned sessions' names
+  from `/tmp/hisn-<uid>/names.json`) and skips `limits::cleanup_stale`.
+- **Immediate name release:** `hisn stop` (and idle-expiry stop) and stale
+  `hisn kill` release the session's name from `/tmp/hisn-<uid>/names.json`
+  immediately, while `stop` still retains the `<session-id>` directory on
+  disk until `hisn ls --prune`. External callers (such as `wakil`) no longer
+  need `<name>-<gen>` generation suffixes to reuse a session name after
+  `stop`.
+- **Instance-bound `kill` and `stop`:**
+  `hisn kill --session <S> --incarnation <INC>` and
+  `hisn stop --session <S> --incarnation <INC>` (requires
+  `PROTOCOL_REVISION = 5`). Each resolves the session directory once and
+  verifies the live incarnation (and `session.json` metadata before
+  mutating state), preventing TOCTOU races on recycled session names. A
+  mismatch returns `E_INCARNATION_MISMATCH`.
+- **Additive `sessioninfo` liveness fields:** `active_exec_count` (number
+  of live execs), `oldest_exec_age_s` (age in seconds of the oldest running
+  exec, or `null`), and `supervisor_uptime_s` (supervisor uptime in
+  seconds); detached exec entries also gain `started_epoch_s` and `age_s`
+  (plain exec entries keep their v0.6.3 keys).
 - `rootfs list --json`: `{"schema":"hisn-rootfs-list/v1","rootfs":[...]}`.
 - `seat add|ls|set-role|revoke --json`: `hisn-seat/v1` (`add` carries the
   credential once, in `credential`) and `hisn-seat-list/v1`.
@@ -59,9 +83,16 @@ With `--json`, a failure of `run --detach`, `stop`, `seat`, `rootfs list`,
 status the plain command uses (125 for a hisn error). The codes are `E_RUN`,
 `E_START_FAILED`, `E_STOP...`, `E_SEAT`, `E_ROOTFS`, `E_LS`, `E_JOURNAL`,
 `E_CURSOR_RESET` and `E_CURSOR_GAP`, plus `E_LIMITS_UNAVAILABLE` (0.7.0 —
-a limits session that cannot be set up; exit 125, no session directory)
-and `E_GPU_UNAVAILABLE` (0.7.1 — a GPU session whose device checks fail;
-exit 125, no session directory; the message names the failed step).
+a limits session that cannot be set up; exit 125, no session directory),
+`E_GPU_UNAVAILABLE` (0.7.1 — a GPU session whose device checks fail;
+exit 125, no session directory; the message names the failed step),
+`E_INCARNATION_MISMATCH` (`kill`/`stop --incarnation` mismatch),
+`E_PROFILE_UNTRUSTED` (now enforced on `hisn run --policy <path>`,
+`--profile <path>`, and `$HISN_PROFILES` when the canonicalized file lies
+under the process cwd, session cwd, an rw grant, `mounts.rw`, or a
+persistent home; `hisn policy validate`/`plan` remain inspection-only),
+and `E_MASK_ABSENT` (`mounts.strict_masks = true` fail-closed when a
+masked path under a writable tree does not exist on the host).
 `hisn exec` has no `--json`; `inspect
 --json`, `list --json` and the other control-socket commands keep printing the
 raw `{"ok":false,...}` response on stdout. The linger warning at
@@ -365,6 +396,23 @@ records) and `limits/pids-max` records. A GPU-enabled session
 (`vendor`, `nodes` — node names only, never paths) and a `gpu`
 field in `ls --json` (`{"vendor": "rocm", "nodes": [...]}`), null
 when GPU is off.
+
+## In-sandbox runtime directory and strict masks
+
+- **In-sandbox `XDG_RUNTIME_DIR`:** hisn mounts a private `0700`, `64 MiB`
+  tmpfs at `/run/hisn/runtime` inside the sandbox and sets
+  `XDG_RUNTIME_DIR=/run/hisn/runtime` (computed, not overridable), allowing
+  in-sandbox tools to create directories and bind UNIX domain sockets
+  there.
+- **`mounts.strict_masks` and private background-writer copies:**
+  `mounts.strict_masks = true` fails session startup closed with
+  `E_MASK_ABSENT` if any `mounts.mask` entry under a writable tree does
+  not exist on the host (default `false` warns and skips). Because
+  `SECCOMP_RET_USER_NOTIF` does not intercept file creation syscalls,
+  callers running private background-writer workspace copies must either
+  pre-seed placeholder files for masked paths in the private copy with
+  `mounts.strict_masks = true`, or pair hisn masks with caller-side
+  post-copy rejection for non-existent masked paths.
 
 ## Open mode
 

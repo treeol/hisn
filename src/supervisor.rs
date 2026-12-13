@@ -3366,8 +3366,8 @@ pub struct Prepared {
     /// before the session dir is created; the checked device list
     /// is passed to the mount planner.
     pub gpu: Option<crate::gpu::GpuRequest>,
-    /// Single-resolved `(path, source)` when `--profile` was used, so the
-    /// trust check in `run_supervisor_inner` validates the exact loaded file.
+    /// Single-resolved `(path, source)` when `--profile` or `--policy` was
+    /// used, so `check_prepared_trust` validates the exact loaded file.
     pub profile_origin: Option<(PathBuf, profile::ProfileSource)>,
 }
 
@@ -3377,12 +3377,18 @@ pub fn prepare(args: &RunArgs, uid: u32) -> Result<Prepared> {
     let mut profile_origin = None;
     let (pol, base, profile_doc) = match (&args.policy, &args.profile) {
         (Some(f), None) => {
-            let p = Policy::load(f).with_context(|| f.display().to_string())?;
-            let b = f
+            let abs_f = if f.is_relative() {
+                cwd_base.join(f)
+            } else {
+                f.clone()
+            };
+            let p = Policy::load(&abs_f).with_context(|| f.display().to_string())?;
+            let b = abs_f
                 .parent()
                 .filter(|b| !b.as_os_str().is_empty())
                 .map(Path::to_path_buf)
                 .unwrap_or(cwd_base.clone());
+            profile_origin = Some((abs_f, profile::ProfileSource::Path));
             (p, b, None)
         }
         (None, Some(spec)) => {
@@ -3743,6 +3749,7 @@ pub fn run(args: RunArgs, allow_host_abstract: bool, verbose: u8) -> Result<i32>
     // is unchanged from 0.6.7).
     let (uid, _gid, _username) = getids(verbose);
     let prepared = prepare(&args, uid)?;
+    check_prepared_trust(&prepared)?;
     if prepared.limits.is_requested() {
         return run_limits_scoped(args, allow_host_abstract, verbose, prepared, uid);
     }
@@ -4790,6 +4797,27 @@ fn run_supervisor_with_ready(
     r
 }
 
+/// Validate `--profile`, `$HISN_PROFILES`, or `--policy` against process cwd,
+/// session cwd, rw grants, `mounts.rw`, and persistent home (`E_PROFILE_UNTRUSTED`).
+pub(crate) fn check_prepared_trust(prep: &Prepared) -> Result<()> {
+    let Some((ref path, source)) = prep.profile_origin else {
+        return Ok(());
+    };
+    let mut rw_paths: Vec<PathBuf> = prep
+        .grants
+        .iter()
+        .filter(|(_, m)| *m == Mode::Rw)
+        .map(|(p, _)| PathBuf::from(p))
+        .collect();
+    rw_paths.extend(prep.policy.rw.iter().cloned());
+    if let crate::policy::Home::Path(ref p) = prep.policy.home {
+        rw_paths.push(p.clone());
+    }
+    let rw_refs: Vec<&Path> = rw_paths.iter().map(PathBuf::as_path).collect();
+    profile::check_profile_trust(path, source, &prep.policy.cwd, &rw_refs)
+        .map_err(anyhow::Error::msg)
+}
+
 fn run_supervisor_inner(
     args: RunArgs,
     allow_host_abstract: bool,
@@ -4805,34 +4833,14 @@ fn run_supervisor_inner(
         Some(p) => p,
         None => prepare(&args, uid)?,
     };
+    check_prepared_trust(&prep)?;
     let policy = prep.policy;
     let risk_entries = prep.risk_entries;
     if !args.grants.iter().all(|g| !g.is_empty()) {
         bail!("empty --grant");
     }
 
-    // Profile trust check: a profile loaded from a file path (`--profile
-    // /path/to/profile.toml`) or `$HISN_PROFILES` that lies under the session
-    // cwd, a rw grant, `mounts.rw`, or a persistent home cannot satisfy
-    // `risk_ack` (`E_PROFILE_UNTRUSTED`) — the sandbox can write it and
-    // self-ack its own risk. Built-in profiles next to the binary are exempt.
-    if let Some((ref path, source)) = prep.profile_origin {
-        let mut rw_paths: Vec<PathBuf> = prep
-            .grants
-            .iter()
-            .filter(|(_, m)| *m == Mode::Rw)
-            .map(|(p, _)| PathBuf::from(p))
-            .collect();
-        // Also check against mounts.rw and persistent home from the inner
-        // policy — the profile's own [policy] can declare these.
-        rw_paths.extend(policy.rw.iter().cloned());
-        if let crate::policy::Home::Path(ref p) = policy.home {
-            rw_paths.push(p.clone());
-        }
-        let rw_refs: Vec<&Path> = rw_paths.iter().map(|p| p.as_path()).collect();
-        profile::check_profile_trust(path, source, &policy.cwd, &rw_refs)
-            .map_err(anyhow::Error::msg)?;
-    }
+    // Profile/policy trust was checked above via `check_prepared_trust(&prep)?`.
 
     // Risk labels were computed in `prepare` from the same document as the
     // applied policy (single load); they are carried in `risk_entries`.
@@ -8564,6 +8572,99 @@ mod tests {
             vec![("/x".to_owned(), Mode::Rw), ("/y".to_owned(), Mode::Ro)]
         );
         assert!(p.roots.iter().any(|r| r.ends_with("hisn-1000")));
+    }
+
+    fn test_policy_args(policy: PathBuf, cwd: PathBuf, grants: Vec<String>) -> RunArgs {
+        RunArgs {
+            policy: Some(policy),
+            profile: None,
+            cwd: Some(cwd),
+            session_id: None,
+            name: None,
+            network: None,
+            allow_host_abstract_sockets: false,
+            ssh_agent_socket: None,
+            quiet_risk: false,
+            home_persist: None,
+            rootfs_path: None,
+            grants,
+            detach: false,
+            json: false,
+            ready_fd: None,
+            command: vec!["true".into()],
+            env: vec![],
+            env_files: vec![],
+            workspace: None,
+            memory: None,
+            cpus: None,
+            pids: None,
+            gpu: false,
+            gpu_nodes: vec![],
+        }
+    }
+
+    #[test]
+    fn policy_trust_rejects_file_inside_session_cwd() {
+        let d = tempfile::tempdir().unwrap();
+        let cwd = d.path().join("ws");
+        fs::create_dir_all(&cwd).unwrap();
+        let pol = cwd.join("hisn.toml");
+        fs::write(
+            &pol,
+            "version = \"hisn-policy/v1\"\n[session]\nnetwork = \"none\"\n",
+        )
+        .unwrap();
+        let prep = prepare(&test_policy_args(pol, cwd, vec![]), 1000).unwrap();
+        let err = check_prepared_trust(&prep).unwrap_err();
+        assert!(
+            err.to_string().contains("E_PROFILE_UNTRUSTED"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn policy_trust_rejects_symlink_into_rw_grant() {
+        let d = tempfile::tempdir().unwrap();
+        let (cwd, grant, ext) = (
+            d.path().join("ws"),
+            d.path().join("grant"),
+            d.path().join("ext"),
+        );
+        for p in [&cwd, &grant, &ext] {
+            fs::create_dir_all(p).unwrap();
+        }
+        let target = grant.join("pol.toml");
+        fs::write(
+            &target,
+            "version = \"hisn-policy/v1\"\n[session]\nnetwork = \"none\"\n",
+        )
+        .unwrap();
+        let link = ext.join("link.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let grants = vec![format!("{}:rw", grant.display())];
+        let prep = prepare(&test_policy_args(link, cwd, grants), 1000).unwrap();
+        let err = check_prepared_trust(&prep).unwrap_err();
+        assert!(
+            err.to_string().contains("E_PROFILE_UNTRUSTED"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn policy_trust_allows_external_policy_outside_workspace() {
+        let d = tempfile::tempdir().unwrap();
+        let (cwd, ext) = (d.path().join("ws"), d.path().join("ext"));
+        for p in [&cwd, &ext] {
+            fs::create_dir_all(p).unwrap();
+        }
+        let pol = ext.join("pol.toml");
+        fs::write(
+            &pol,
+            "version = \"hisn-policy/v1\"\n[session]\nnetwork = \"none\"\n",
+        )
+        .unwrap();
+        let prep = prepare(&test_policy_args(pol, cwd, vec![]), 1000).unwrap();
+        assert!(check_prepared_trust(&prep).is_ok());
     }
 
     /// Test fake for [`SessionGuard`]: the kill/reap actions are injected

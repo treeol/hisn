@@ -7,6 +7,52 @@ All notable changes to hisn are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-13
+
+Session lifecycle, trust hardening, in-sandbox `XDG_RUNTIME_DIR`, and
+standalone SSH Git signing for external callers (`wakil`) and direct
+CLI use. Control protocol stays at `PROTOCOL_VERSION = 3` and bumps
+`PROTOCOL_REVISION` to `5` (`INCARNATION_REVISION = 5`) for
+incarnation-guarded `kill`/`stop`; v0.6.3–v0.7.1 clients remain
+wire-compatible (`tests/leak/compat_063.sh` passes 34/34).
+
+- **Runtime-root-scoped `ls` / `ls --prune`:** `hisn ls --runtime-root
+  <DIR>` restricts listing, `--session` resolution, and `--prune`/
+  `--purge` to a single validated `0700` root without disturbing other
+  roots; scoped prune releases removed `(name, id)` entries directly
+  and skips host-wide `limits::cleanup_stale` (also skipped on `--dry-run`).
+- **Immediate session name release on `stop` & stale `kill`:**
+  `hisn stop` (and idle expiry) immediately releases the session name
+  from `names.json` while keeping the `<session-id>` directory and
+  `session.json` on disk; stale `hisn kill` also releases the name
+  when removing a stale directory. Callers no longer need `<name>-<gen>`
+  suffixes or `ls --prune` before reusing a stopped session name.
+- **Instance-bound `kill` & `stop` (`--incarnation`):** `SessionMeta`
+  persists `incarnation`; `hisn kill` and `hisn stop` accept
+  `--incarnation <ID>`, resolve the session directory once and talk
+  directly to `<dir>/control.sock`, and reject mismatches fail-closed
+  with `E_INCARNATION_MISMATCH` without touching the live session.
+- **Mask alias checks, `mounts.strict_masks`, & policy/profile trust:**
+  `mountinfo` startup checks reject host bind/submount aliases that
+  would expose masked paths through another bound tree; `mounts.strict_masks = true`
+  fails closed with `E_MASK_ABSENT` on absent masks under writable
+  trees; `$HISN_PROFILES` must be absolute and outside workspace/rw-grants;
+  and `hisn run --policy <file>` enforces `E_PROFILE_UNTRUSTED`.
+- **In-sandbox `XDG_RUNTIME_DIR` & `sessioninfo` liveness:** every
+  sandbox mounts a per-session `0700` `64 MiB` tmpfs at
+  `/run/hisn/runtime` and sets `XDG_RUNTIME_DIR=/run/hisn/runtime`.
+  `sessioninfo` adds `active_exec_count`, `oldest_exec_age_s`,
+  `supervisor_uptime_s`, and detached-exec `started_epoch_s`/`age_s`
+  (plain exec wire keys unchanged).
+- **Standalone SSH key interface & opt-in Git signing:** `hisn run`
+  adds `--ssh-agent`, `--ssh-key <SPEC>` (`SHA256:...`, inline OpenSSH
+  public keys, or host `.pub` files; private keys rejected), `--git-sign`
+  (also `[ssh].git_sign = true`), `--git-user-name`, and `--git-user-email`.
+  Signing config is injected via `GIT_CONFIG_COUNT`/`KEY`/`VALUE` without
+  clobbering `--home-persist` or `.git/config`, with fail-fast upstream
+  agent verification and `RiskLabel::Signing` reporting for CLI-enabled
+  agents.
+
 ## [0.7.1] - 2026-12-01
 
 Opt-in ROCm GPU passthrough (ADR 0025): `[gpu]` profile section or
@@ -1127,7 +1173,9 @@ First release.
 - `hisn exec` verifies fail-closed, before running anything, that the root it
   entered is the sandbox root (DESIGN D25).
 
-[Unreleased]: https://github.com/treeol/hisn/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/treeol/hisn/compare/v0.7.2...HEAD
+[0.7.2]: https://github.com/treeol/hisn/compare/v0.7.1...v0.7.2
+[0.7.1]: https://github.com/treeol/hisn/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/treeol/hisn/compare/v0.6.7...v0.7.0
 [0.6.7]: https://github.com/treeol/hisn/compare/v0.6.5...v0.6.7
 [0.6.5]: https://github.com/treeol/hisn/compare/v0.6.4...v0.6.5

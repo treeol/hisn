@@ -374,6 +374,9 @@ pub struct Shared {
     /// 0.6.4: this supervisor's incarnation id; a detached exec is
     /// `(incarnation, exec_id)`.
     incarnation: String,
+    /// UTC Unix timestamp (seconds) when this supervisor started, for
+    /// `sessioninfo` uptime reporting.
+    started_epoch_s: u64,
     /// 0.6.4: live detached execs and the session `stopping` flag.
     detached: execlog::Registry,
     /// 0.6.4: the 32-detached-exec limit.
@@ -479,6 +482,13 @@ struct ClientInfo {
     connected_since: String,
 }
 
+fn epoch_now_s() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// 0.4.1 step 3: a live exec, for `ls --json` `execs[]`.
 #[derive(Clone)]
 struct ExecInfo {
@@ -486,6 +496,7 @@ struct ExecInfo {
     argv0: String,
     tty: bool,
     attach: bool,
+    started_epoch_s: u64,
     /// 0.6.4: `Some` for a detached exec (its `ls --json` entry gains
     /// `detached`, `incarnation`, `state`, `seat`).
     detached: Option<DetachedInfo>,
@@ -499,7 +510,7 @@ struct DetachedInfo {
 /// One `execs[]` entry of `sessioninfo` / `ls --json`. A plain exec keeps
 /// its v0.6.3 keys exactly; a detached one adds `detached`, `incarnation`,
 /// `state` and `seat` (additive).
-fn exec_info_json(id: u64, e: &ExecInfo, incarnation: &str) -> Value {
+fn exec_info_json(id: u64, e: &ExecInfo, incarnation: &str, now_epoch_s: u64) -> Value {
     let mut v = json!({
         "exec_id": format!("e-{id}"),
         "pid": e.pid,
@@ -512,8 +523,20 @@ fn exec_info_json(id: u64, e: &ExecInfo, incarnation: &str) -> Value {
         v["incarnation"] = json!(incarnation);
         v["state"] = json!("running");
         v["seat"] = json!(d.seat);
+        v["started_epoch_s"] = json!(e.started_epoch_s);
+        v["age_s"] = json!(now_epoch_s.saturating_sub(e.started_epoch_s));
     }
     v
+}
+
+fn oldest_exec_age_s<'a>(
+    execs: impl Iterator<Item = &'a ExecInfo>,
+    now_epoch_s: u64,
+) -> Option<u64> {
+    execs
+        .map(|e| e.started_epoch_s)
+        .min()
+        .map(|s| now_epoch_s.saturating_sub(s))
 }
 
 /// The authorization target of an `execsignal` (plan 7 B11): the seat of a
@@ -1918,6 +1941,7 @@ impl Shared {
                     argv0: argv0.clone(),
                     tty: req.tty,
                     attach: req.attach,
+                    started_epoch_s: epoch_now_s(),
                     detached: detached.then(|| DetachedInfo {
                         seat: client.seat.clone(),
                     }),
@@ -2625,13 +2649,16 @@ impl Shared {
                 })
             })
             .collect();
-        let execs: Vec<Value> = self
-            .exec_table
-            .lock()
-            .expect("exec_table")
-            .infos()
-            .map(|(id, e)| exec_info_json(id, e, &self.incarnation))
-            .collect();
+        let now_epoch_s = epoch_now_s();
+        let (execs, oldest_age_s) = {
+            let table = self.exec_table.lock().expect("exec_table");
+            let oldest = oldest_exec_age_s(table.infos().map(|(_, e)| e), now_epoch_s);
+            let list: Vec<Value> = table
+                .infos()
+                .map(|(id, e)| exec_info_json(id, e, &self.incarnation, now_epoch_s))
+                .collect();
+            (list, oldest)
+        };
         // `"starting"`: a service whose readiness has not passed yet is
         // reported as starting. `start_in_sandbox_service` inserts the
         // state as "starting"; only the readiness pass (in
@@ -2653,8 +2680,12 @@ impl Shared {
                 })
             })
             .collect();
+        let active_exec_count = execs.len();
         ok(
             json!({ "clients": clients, "execs": execs, "services": services,
+                   "active_exec_count": active_exec_count,
+                   "oldest_exec_age_s": oldest_age_s,
+                   "supervisor_uptime_s": now_epoch_s.saturating_sub(self.started_epoch_s),
                    "journal_failures": journal_failures, "journal_bytes": journal_bytes,
                    "workspace": self.workspace.id,
                    "supervisor_pid": std::process::id(),
@@ -6566,6 +6597,7 @@ fn start_control(a: &mut SessionControlArgs<'_>) -> Result<SessionControl> {
         spawn_gate: RwLock::new(()),
         exec_table: Mutex::new(ExecTable::default()),
         incarnation: a.incarnation.clone(),
+        started_epoch_s: epoch_now_s(),
         detached: execlog::Registry::default(),
         detach_slots: execlog::Slots::new(execlog::MAX_DETACHED),
         stop_ended: Mutex::new(Vec::new()),
@@ -7466,13 +7498,14 @@ mod tests {
             argv0: "sleep".into(),
             tty: false,
             attach: false,
+            started_epoch_s: 1_000,
             detached,
         }
     }
 
     #[test]
     fn ls_json_lists_detached_execs() {
-        let plain = exec_info_json(1, &exec_info(None), "INC");
+        let plain = exec_info_json(1, &exec_info(None), "INC", 1_042);
         assert_eq!(
             plain,
             json!({"exec_id":"e-1","pid":9,"argv0":"sleep","tty":false,"attach":false}),
@@ -7484,14 +7517,59 @@ mod tests {
                 seat: Some("bob".into()),
             })),
             "INC",
+            1_042,
         );
         assert_eq!(d["detached"], true);
         assert_eq!(d["incarnation"], "INC");
         assert_eq!(d["state"], "running");
         assert_eq!(d["seat"], "bob");
         assert_eq!(d["exec_id"], "e-2");
-        let owner = exec_info_json(3, &exec_info(Some(DetachedInfo { seat: None })), "INC");
+        assert_eq!(d["started_epoch_s"], 1_000);
+        assert_eq!(d["age_s"], 42);
+        let owner = exec_info_json(
+            3,
+            &exec_info(Some(DetachedInfo { seat: None })),
+            "INC",
+            1_042,
+        );
         assert!(owner["seat"].is_null());
+    }
+
+    #[test]
+    fn wedged_exec_blocks_idle_and_reports_oldest_age() {
+        let mut t = ExecTable::default();
+        assert_eq!(oldest_exec_age_s(t.infos().map(|(_, e)| e), 2_000), None);
+        let mut slow = exec_info(None);
+        slow.started_epoch_s = 1_000;
+        let mut newer = exec_info(Some(DetachedInfo { seat: None }));
+        newer.pid = 10;
+        newer.started_epoch_s = 1_500;
+        t.insert_info(1, slow);
+        t.insert_info(2, newer);
+        assert_eq!(
+            oldest_exec_age_s(t.infos().map(|(_, e)| e), 1_800),
+            Some(800)
+        );
+        assert!(!crate::lifecycle::idle_due(
+            false,
+            !t.is_empty(),
+            1_000,
+            9_999,
+            60
+        ));
+        t.remove(1);
+        assert_eq!(
+            oldest_exec_age_s(t.infos().map(|(_, e)| e), 1_800),
+            Some(300)
+        );
+        t.remove(2);
+        assert!(crate::lifecycle::idle_due(
+            false,
+            !t.is_empty(),
+            1_000,
+            9_999,
+            60
+        ));
     }
 
     #[test]

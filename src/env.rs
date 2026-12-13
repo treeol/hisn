@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use crate::mounts::SANDBOX_HOME;
+use crate::mounts::{SANDBOX_HOME, SANDBOX_RUNTIME_DIR};
 use crate::policy::ResolvedPolicy;
 
 pub const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -40,7 +40,8 @@ pub struct ScrubbedEnv {
 /// variables): they can neither be passed through nor overridden, by
 /// `env.pass`, `env.set` or an `exec` request (DESIGN §14.5).
 pub fn is_computed(name: &str) -> bool {
-    matches!(name, "HOME" | "USER" | "LOGNAME") || CACHE_VARS.iter().any(|(n, _)| *n == name)
+    matches!(name, "HOME" | "USER" | "LOGNAME" | "XDG_RUNTIME_DIR")
+        || CACHE_VARS.iter().any(|(n, _)| *n == name)
 }
 
 pub fn looks_secret(name: &str) -> bool {
@@ -138,6 +139,7 @@ pub fn scrub<'a>(
     // 4. Computed variables; HOME, USER, LOGNAME and the cache dirs cannot be
     //    overridden (they replace anything `env.pass`/`env.set` produced).
     vars.insert("HOME".into(), SANDBOX_HOME.into());
+    vars.insert("XDG_RUNTIME_DIR".into(), SANDBOX_RUNTIME_DIR.into());
     vars.insert("USER".into(), username.to_owned());
     vars.insert("LOGNAME".into(), username.to_owned());
     for (name, sub) in CACHE_VARS {
@@ -298,6 +300,7 @@ mod tests {
             "XDG_CACHE_HOME",
             "XDG_CONFIG_HOME",
             "XDG_DATA_HOME",
+            "XDG_RUNTIME_DIR",
             "npm_config_cache",
         ];
         want.sort_unstable();
@@ -407,5 +410,18 @@ mod tests {
         let e = scrub(&pol(&[], &[]), [("PATH", "/usr/bin")], "alice", visible);
         assert!(!e.vars.contains_key("TERM") && !e.vars.contains_key("LANG"));
         assert_eq!(e.vars["PATH"], "/usr/bin");
+    }
+
+    #[test]
+    fn xdg_runtime_dir_is_set_and_computed() {
+        assert!(is_computed("XDG_RUNTIME_DIR"));
+        let p = pol(&["XDG_RUNTIME_DIR"], &[("XDG_RUNTIME_DIR", "/tmp/evil")]);
+        let e = scrub(
+            &p,
+            [("XDG_RUNTIME_DIR", "/run/user/1000")],
+            "alice",
+            visible,
+        );
+        assert_eq!(e.vars["XDG_RUNTIME_DIR"], SANDBOX_RUNTIME_DIR);
     }
 }

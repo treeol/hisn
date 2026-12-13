@@ -14,11 +14,14 @@ pub const TOOLCHAIN_DIRS: [&str; 7] = ["/usr", "/bin", "/sbin", "/lib", "/lib32"
 pub const NIX_DIR: &str = "/nix";
 /// Sandbox home directory (DESIGN §4.4).
 pub const SANDBOX_HOME: &str = "/run/hisn/home";
+/// Sandbox `XDG_RUNTIME_DIR` (private `0700` tmpfs under `/run`).
+pub const SANDBOX_RUNTIME_DIR: &str = "/run/hisn/runtime";
 /// Device nodes bind-mounted into `/dev` (DESIGN §4.3).
 pub const DEV_NODES: [&str; 6] = ["null", "zero", "full", "random", "urandom", "tty"];
 
 pub const TMP_SIZE: u64 = 1 << 30;
 pub const RUN_SIZE: u64 = 64 << 20;
+pub const RUNTIME_DIR_SIZE: u64 = 64 << 20;
 pub const HOME_SIZE: u64 = 1 << 30;
 pub const ETC_SIZE: u64 = 4 << 20;
 pub const DEV_SIZE: u64 = 1 << 20;
@@ -739,6 +742,15 @@ pub fn plan_with_sysfs(
             MountKind::BindRw { recursive: false },
         )),
     }
+    ops.push(op(
+        SANDBOX_RUNTIME_DIR,
+        None,
+        MountKind::Tmpfs {
+            size: RUNTIME_DIR_SIZE,
+            mode: 0o700,
+            readonly: false,
+        },
+    ));
 
     // 3b. /dev/shm (optional, opt-in via session.shm).
     if policy.shm {
@@ -2062,6 +2074,21 @@ mod tests {
                 PathBuf::from("/data/rw/s"),
                 PathBuf::from("/home/persist/.netrc")
             ]
+        );
+    }
+
+    #[test]
+    fn runtime_dir_is_private_0700_tmpfs_under_run() {
+        let ops = plan(&pol("/work/p"), &facts(), &[], &[]).unwrap();
+        let pos = |p: &str| ops.iter().position(|o| o.target == Path::new(p)).unwrap();
+        assert!(pos("/run") < pos(SANDBOX_RUNTIME_DIR));
+        assert_eq!(
+            find(&ops, SANDBOX_RUNTIME_DIR).unwrap().kind,
+            MountKind::Tmpfs {
+                size: RUNTIME_DIR_SIZE,
+                mode: 0o700,
+                readonly: false,
+            }
         );
     }
 }

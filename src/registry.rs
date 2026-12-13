@@ -177,10 +177,12 @@ pub fn reserve(
         }
         i
     });
-    // A name is taken while the index maps it. The index is repaired by
-    // `ls --prune` (which drops entries whose session dir is gone), so a name
-    // becomes reusable only after the session dir is removed — a stopped
-    // session's dir is kept, so its name stays taken (0.4.1 step 6). This
+    // A name is taken while the index maps it. Stopped sessions now release
+    // their name immediately via `release_session_name` while keeping their
+    // `<session-id>` directory and `session.json.name` for
+    // inspection/archiving/prefix-prune, so a stopped session's name is
+    // reusable at once; crashed sessions still hold their name until pruned
+    // or killed (which drops the entry via `ls --prune` repair). This
     // index-based check is also race-free across concurrent `run`s, which a
     // directory-existence check (the dir is published later) is not.
     if idx.names.contains_key(name) {
@@ -204,6 +206,34 @@ pub fn release(reg_root: &Path, name: &str, id: &str) -> io::Result<()> {
         write_index(reg_root, &idx)?;
     }
     Ok(())
+}
+
+/// Release a session's active name reservation while keeping its directory:
+/// unlink `<session_dir>/name` and drop the index entry, atomically under
+/// the registry lock. The directory and `session.json` (including its
+/// `name` field) stay for inspection/archiving/prefix-prune. Captures the
+/// name before unlinking (`name` file first, then `session.json`), so
+/// `repair` cannot resurrect it from the scan (which reads `name` files).
+/// `release` only removes the name if it still maps to `id`, so this never
+/// disturbs a newly reassigned session. Returns whether a name was held.
+pub fn release_session_name(
+    reg_root: &Path,
+    session_dir: &Path,
+    id: &str,
+    uid: u32,
+) -> io::Result<bool> {
+    let _lock = Lock::take(reg_root, uid).map_err(|e| io::Error::other(e.to_string()))?;
+    let name =
+        name_of(session_dir).or_else(|| crate::sessionmeta::read(session_dir).and_then(|m| m.name));
+    match fs::remove_file(session_dir.join(NAME_FILE)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    if let Some(n) = &name {
+        release(reg_root, n, id)?;
+    }
+    Ok(name.is_some())
 }
 
 /// Write `name` into a session directory, mode 0600.
@@ -293,12 +323,34 @@ mod tests {
         ));
     }
 
+    fn mk_named_session(root: &Path, id: &str, name: &str) -> PathBuf {
+        let dir = root.join(id);
+        fs::create_dir_all(&dir).unwrap();
+        write_name_file(&dir, name).unwrap();
+        let meta = crate::sessionmeta::SessionMeta::new(
+            id,
+            Some(name),
+            crate::sessionmeta::Owner {
+                uid: uid(),
+                label: "local".into(),
+                client_id: "test".into(),
+                extra: std::collections::BTreeMap::new(),
+            },
+            "/w",
+            "host",
+        );
+        meta.write_to(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn name_is_reusable_after_prune_repairs_the_index() {
         // 0.4.1 step 6: a stopped session keeps its dir (and its name). `ls
         // --prune` removes the dir and repairs the index (drops the entry);
         // only then is the name free. `reserve` itself keeps the index entry
-        // while the dir exists.
+        // while the dir exists. (Stopped sessions now also release their
+        // name immediately via `release_session_name`, keeping the dir; a
+        // crashed session still holds its name until this prune path.)
         let reg = tmp("reg");
         let r1 = tmp("r1");
         let roots = vec![r1.clone()];
@@ -323,6 +375,86 @@ mod tests {
             reserve(&reg, &roots, "seat", "newid").unwrap();
         }
         assert_eq!(resolve_name(&reg, &roots, "seat").as_deref(), Some("newid"));
+    }
+
+    #[test]
+    fn release_session_name_frees_name_and_repair_does_not_resurrect_it() {
+        let reg = tmp("reg");
+        let r1 = tmp("r1");
+        let roots = vec![r1.clone()];
+        // Real `run` order: reserve first, then publish the dir carrying
+        // the name file (a name file already on disk would be rebuilt
+        // into the index by `reserve`'s scan fallback).
+        {
+            let _l = Lock::take(&reg, uid()).unwrap();
+            reserve(&reg, &roots, "work", "id1").unwrap();
+        }
+        let dir1 = mk_named_session(&r1, "id1", "work");
+        assert!(release_session_name(&reg, &dir1, "id1", uid()).unwrap());
+        assert!(!dir1.join(NAME_FILE).exists(), "name file removed");
+        assert!(dir1.exists(), "session dir kept");
+        assert_eq!(
+            crate::sessionmeta::read(&dir1).unwrap().name.as_deref(),
+            Some("work"),
+            "session.json.name kept for inspection"
+        );
+        assert!(
+            !read_index(&reg).unwrap().names.contains_key("work"),
+            "names.json no longer has work"
+        );
+        {
+            let _l = Lock::take(&reg, uid()).unwrap();
+            repair(&reg, &roots).unwrap();
+            assert!(
+                !read_index(&reg).unwrap().names.contains_key("work"),
+                "repair must not resurrect work"
+            );
+            reserve(&reg, &roots, "work", "id2").unwrap();
+        }
+        assert_eq!(resolve_name(&reg, &roots, "work").as_deref(), Some("id2"));
+        assert!(dir1.exists());
+        assert_eq!(
+            crate::sessionmeta::read(&dir1).unwrap().name.as_deref(),
+            Some("work")
+        );
+    }
+
+    #[test]
+    fn release_session_name_is_idempotent_and_does_not_disturb_reassigned_name() {
+        let reg = tmp("reg");
+        let r1 = tmp("r1");
+        let roots = vec![r1.clone()];
+        // Reserve before publishing the dir, as in `run` (see above).
+        {
+            let _l = Lock::take(&reg, uid()).unwrap();
+            reserve(&reg, &roots, "work", "id1").unwrap();
+        }
+        let dir1 = mk_named_session(&r1, "id1", "work");
+        assert!(release_session_name(&reg, &dir1, "id1", uid()).unwrap());
+        {
+            let _l = Lock::take(&reg, uid()).unwrap();
+            reserve(&reg, &roots, "work", "id2").unwrap();
+        }
+        // Second call on the old dir: name file is already gone, but
+        // session.json still names "work"; release() must not disturb id2.
+        let _ = release_session_name(&reg, &dir1, "id1", uid()).unwrap();
+        assert_eq!(
+            read_index(&reg)
+                .unwrap()
+                .names
+                .get("work")
+                .map(String::as_str),
+            Some("id2")
+        );
+        let _ = release_session_name(&reg, &dir1, "id1", uid()).unwrap();
+        assert_eq!(
+            read_index(&reg)
+                .unwrap()
+                .names
+                .get("work")
+                .map(String::as_str),
+            Some("id2")
+        );
     }
 
     #[test]

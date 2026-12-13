@@ -52,6 +52,9 @@ pub const E_BUSY: &str = "E_BUSY";
 /// supervisor instead of silently closing the connection, and by the CLI
 /// before sending an oversized request.
 pub const E_TOO_LARGE: &str = "E_TOO_LARGE";
+/// The `kill`/`stop --incarnation` guard did not match the target
+/// session's incarnation (the name may have been recycled).
+pub const E_INCARNATION_MISMATCH: &str = "E_INCARNATION_MISMATCH";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -108,6 +111,11 @@ pub enum Request {
     Kill {
         #[serde(default = "term")]
         signal: String,
+        /// Revision 5: guard against a recycled session name; the target
+        /// session's incarnation must match. Requires
+        /// `client.protocol_version >= 5` (see [`check_detach`]).
+        #[serde(default)]
+        incarnation: Option<String>,
         #[serde(default)]
         client: Option<ClientField>,
     },
@@ -294,6 +302,26 @@ pub fn check_detach(req: &Request, fds: usize) -> Option<(&'static str, String)>
             })
     };
     match req {
+        // Revision 5: `kill --incarnation` exists only from
+        // `INCARNATION_REVISION`; a plain kill is unchanged.
+        Request::Kill {
+            incarnation: Some(_),
+            ..
+        } => {
+            if req
+                .declared_version()
+                .is_none_or(|v| v < crate::sessionmeta::INCARNATION_REVISION)
+            {
+                return Some((
+                    E_UNSUPPORTED,
+                    format!(
+                        "kill with incarnation requires protocol_version >= {}",
+                        crate::sessionmeta::INCARNATION_REVISION
+                    ),
+                ));
+            }
+            return None;
+        }
         // 0.6.4 A2: the three exec ops exist only from revision 4.
         Request::ExecStatus { .. } | Request::ExecOutput { .. } | Request::ExecSignal { .. } => {
             return needs_rev(req.op_name());
@@ -875,6 +903,7 @@ mod tests {
             parse_request(r#"{"op":"kill"}"#).unwrap(),
             Request::Kill {
                 signal: "TERM".into(),
+                incarnation: None,
                 client: None
             }
         );
@@ -1699,12 +1728,54 @@ mod tests {
 
     #[test]
     fn supervisor_accepts_revision_3_and_4_clients() {
-        // The gate compares with the supervisor's revision (4): both pass,
-        // 5 does not.
+        // The gate compares with the supervisor's revision (5): 3, 4 and 5
+        // pass, 6 does not.
         assert!(version_gate(Some(3)).is_ok());
         assert!(version_gate(Some(4)).is_ok());
-        assert!(version_gate(Some(5)).is_err());
-        assert_eq!(PROTOCOL_REVISION, 4);
+        assert!(version_gate(Some(5)).is_ok());
+        assert!(version_gate(Some(6)).is_err());
+        assert_eq!(PROTOCOL_REVISION, 5);
+    }
+
+    #[test]
+    fn kill_without_incarnation_parses_and_passes_check() {
+        let r = parse_request(r#"{"op":"kill"}"#).unwrap();
+        match &r {
+            Request::Kill { incarnation, .. } => assert_eq!(*incarnation, None),
+            other => panic!("expected Kill, got {other:?}"),
+        }
+        assert!(check_detach(&r, 0).is_none());
+        let r = parse_request(r#"{"op":"kill","client":{"protocol_version":3}}"#).unwrap();
+        assert!(check_detach(&r, 0).is_none());
+    }
+
+    #[test]
+    fn kill_with_incarnation_requires_revision_5() {
+        for extra in [
+            "",
+            r#","client":{"label":"x"}"#,
+            r#","client":{"protocol_version":3}"#,
+            r#","client":{"protocol_version":4}"#,
+        ] {
+            let r = parse_request(&format!(
+                r#"{{"op":"kill","incarnation":"20261213T000000Z-abcd"{extra}}}"#
+            ))
+            .unwrap();
+            let (code, msg) = check_detach(&r, 0).unwrap();
+            assert_eq!(code, E_UNSUPPORTED, "{extra}");
+            assert_eq!(
+                msg,
+                format!(
+                    "kill with incarnation requires protocol_version >= {}",
+                    crate::sessionmeta::INCARNATION_REVISION
+                )
+            );
+        }
+        let r = parse_request(
+            r#"{"op":"kill","incarnation":"20261213T000000Z-abcd","client":{"protocol_version":5}}"#,
+        )
+        .unwrap();
+        assert!(check_detach(&r, 0).is_none());
     }
 
     #[test]
@@ -2094,6 +2165,7 @@ mod tests {
             E_UNSUPPORTED,
             E_BUSY,
             E_TOO_LARGE,
+            E_INCARNATION_MISMATCH,
         ];
         for code in real {
             assert!(

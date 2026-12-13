@@ -321,8 +321,15 @@ files are deleted when older than the oldest journal record or beyond 256.
 `hisn stop --session S` and idle expiry share `lifecycle::stop_and_keep`:
 state `stopping`, SIGTERM to the session, wait for the exit, state `stopped`.
 The wait blocks on a pidfd of the supervisor when one can be opened; only the
-no-pidfd fallback polls, with bounded exponential backoff. The directory and
-the name are kept.
+no-pidfd fallback polls, with bounded exponential backoff. The `<session-id>` directory and `session.json` (including its historical `name`
+field for inspection, archiving, and `--name-prefix` pruning) are kept, while
+the active name reservation (`names.json` and `<dir>/name`) is released
+immediately so the name can be reused without waiting for `ls --prune`;
+post-stop `stop`/`kill` addresses the retained directory by `<session-id>`.
+Both `stop` and `kill` accept `--incarnation ID` (protocol revision 5) to
+refuse the operation with `E_INCARNATION_MISMATCH` on mismatch or missing
+metadata, `E_BAD_REQUEST` on an empty ID, or `E_VERSION` against live
+supervisors below revision 5.
 
 | Case | Output | Exit |
 |---|---|---|
@@ -332,12 +339,17 @@ the name are kept.
 | stop could not be recorded or signalled | an error line | 1 |
 
 `hisn kill` sends a signal to the sandbox of a live session and, on a stale
-session, removes the directory.
+session, removes the directory and releases its active name reservation.
 
 ## Pruning and archival
 
 `hisn ls --prune` removes stopped and crashed session directories.
 
+- `--runtime-root DIR` restricts `ls` / `--prune` / `--purge` / `--dry-run` to
+  that single runtime root directory (validated as an existing `0700` dir owned
+  by the caller; missing root yields an empty listing without creating it).
+  Scoped prune releases only the names of removed sessions instead of repairing
+  the shared index across all roots.
 - `--name-prefix P` restricts it to sessions whose name starts with `P`. An
   unnamed session never matches.
 - `--dry-run` lists what would be pruned and removes nothing.

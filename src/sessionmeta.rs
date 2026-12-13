@@ -40,7 +40,7 @@ pub const HISN_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// declares a higher revision is answered `E_VERSION`; absent means
 /// revision 1 (0.4.3 behaviour). The release version string must never be
 /// compared, so a `-dev` build can use its own feature.
-pub const PROTOCOL_REVISION: u32 = 4;
+pub const PROTOCOL_REVISION: u32 = 5;
 
 /// The wire field name for the revision (`client.protocol_version`).
 /// Kept as the historical field name; there is one concept — the protocol
@@ -48,13 +48,19 @@ pub const PROTOCOL_REVISION: u32 = 4;
 ///
 /// 0.6.4 (plan section 7 B3): this is now the revision that *existing*
 /// commands declare, and it stays 3 while [`PROTOCOL_REVISION`] (what a
-/// supervisor speaks and records) is 4, so a request from this CLI is
-/// byte-identical to v0.6.3 and a v0.6.3 supervisor still accepts it.
+/// supervisor speaks and records) advances (4 in 0.6.4, 5 for `--incarnation`),
+/// so an unguarded request from this CLI stays byte-identical to v0.6.3 and a
+/// v0.6.3 supervisor still accepts it.
 pub const PROTOCOL_VERSION: u32 = 3;
 
 /// 0.6.4: the revision declared only by requests that use a revision-4
 /// feature (`exec --detach`, `exec-status`, `exec-output`, `exec-signal`).
 pub const DETACH_REVISION: u32 = 4;
+
+/// The revision declared only by requests using `--incarnation` on
+/// `kill`/`stop`. Such a request guards the operation against a recycled
+/// session name by requiring the target session's incarnation to match.
+pub const INCARNATION_REVISION: u32 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -153,6 +159,11 @@ pub struct SessionMeta {
     /// forward-compatible).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<crate::workspace::WorkspaceRef>,
+    /// The session incarnation, written at creation so `kill`/`stop
+    /// --incarnation` can guard against a recycled session name. Absent
+    /// (`None`) on sessions created before revision 5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation: Option<String>,
     /// Session env snapshot: keys declared at `run --env K=V` (0.4.0 step 4).
     /// Values matching `looks_secret` are stored as `"<redacted>"` on disk;
     /// the real values are held in supervisor memory.
@@ -191,6 +202,7 @@ impl SessionMeta {
             hisn_version: None,
             protocol_revision: None,
             workspace: None,
+            incarnation: None,
             extra: std::collections::BTreeMap::new(),
         }
     }
@@ -387,13 +399,27 @@ mod tests {
     }
 
     #[test]
+    fn incarnation_absent_is_none_and_some_round_trips() {
+        let old = r#"{"schema":"hisn-session/v1","id":"abc","name":"nm","owner":{"uid":1000,"label":"local","client_id":"c1"},"created":{"ts":"2026-11-07T12:00:00Z","by":"local"},"cwd":"/w","rootfs":null,"network":"host","state":"running"}"#;
+        let m: SessionMeta = serde_json::from_str(old).unwrap();
+        assert_eq!(m.incarnation, None);
+        let mut m2 = SessionMeta::new("abc", Some("nm"), owner(), "/w", "host");
+        assert_eq!(m2.incarnation, None);
+        m2.incarnation = Some("20261213T000000Z-abcd".into());
+        let body = serde_json::to_string(&m2).unwrap();
+        let back: SessionMeta = serde_json::from_str(&body).unwrap();
+        assert_eq!(back.incarnation.as_deref(), Some("20261213T000000Z-abcd"));
+    }
+
+    #[test]
     fn protocol_revision_is_two_and_the_version_string_is_never_the_gate() {
         // Item 1: the gate is the integer revision, not the release version.
         // This build is `0.5.1-dev` (Cargo.toml) and must still declare
         // revision 3 so its own CLI can use its own feature.
-        assert_eq!(PROTOCOL_REVISION, 4);
+        assert_eq!(PROTOCOL_REVISION, 5);
+        assert_eq!(INCARNATION_REVISION, 5);
         assert_eq!(crate::control::PROTOCOL_VERSION, 3);
-        assert_eq!(crate::control::PROTOCOL_REVISION, 4);
+        assert_eq!(crate::control::PROTOCOL_REVISION, 5);
         // A dev version string does not lower the revision.
         assert!(HISN_VERSION.contains(env!("CARGO_PKG_VERSION")));
     }

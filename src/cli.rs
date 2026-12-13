@@ -562,6 +562,10 @@ pub struct RevokeArgs {
 
 #[derive(Debug, Args)]
 pub struct LsArgs {
+    /// Restrict `ls`/`--prune`/`--purge`/`--dry-run` to this single runtime
+    /// root directory instead of every candidate root.
+    #[arg(long, value_name = "DIR")]
+    pub runtime_root: Option<PathBuf>,
     #[arg(long)]
     pub session: Option<String>,
     /// Print JSON instead of text.
@@ -593,6 +597,10 @@ pub struct KillArgs {
     pub session: String,
     #[arg(long, default_value = "TERM")]
     pub signal: String,
+    /// Guard against a recycled session name: require the target session's
+    /// incarnation to match this value (revision 5).
+    #[arg(long, value_name = "ID")]
+    pub incarnation: Option<String>,
     /// Seat credential file (0.5.1); `-` reads one line from stdin (0.6.3).
     /// Alternatively `HISN_SEAT_TOKEN`.
     #[arg(long, value_name = "PATH")]
@@ -604,6 +612,10 @@ pub struct StopArgs {
     /// Session name or id.
     #[arg(long)]
     pub session: String,
+    /// Guard against a recycled session name: require the target session's
+    /// incarnation to match this value (revision 5).
+    #[arg(long, value_name = "ID")]
+    pub incarnation: Option<String>,
     /// Seat credential file (0.5.1); `-` reads one line from stdin (0.6.3).
     /// Alternatively `HISN_SEAT_TOKEN`.
     #[arg(long, value_name = "PATH")]

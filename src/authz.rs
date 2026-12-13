@@ -413,6 +413,7 @@ mod tests {
             (
                 Request::Kill {
                     signal: "TERM".into(),
+                    incarnation: None,
                     client: None,
                 },
                 Op::Kill,
@@ -503,6 +504,7 @@ mod tests {
             Request::Inspect { client: None },
             Request::Kill {
                 signal: "TERM".into(),
+                incarnation: None,
                 client: None,
             },
             Request::Exec {
@@ -597,6 +599,7 @@ mod tests {
                 Op::Kill,
                 Request::Kill {
                     signal: "TERM".into(),
+                    incarnation: None,
                     client: None,
                 },
             ),

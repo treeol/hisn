@@ -87,6 +87,50 @@ pub fn ensure_root(root: &Path, uid: u32) -> Result<(), SessionError> {
     Ok(())
 }
 
+/// Validate an existing runtime root without creating it: a real directory
+/// owned by `uid`, mode 0700, not a symlink. `Ok(false)` when the root does
+/// not exist yet (nothing is created); `Ok(true)` when it exists and is safe.
+pub fn validate_existing_root(root: &Path, uid: u32) -> Result<bool, SessionError> {
+    if !root.is_absolute() {
+        return Err(SessionError::Unsafe {
+            path: root.into(),
+            reason: format!("runtime root {} must be an absolute path", root.display()),
+        });
+    }
+    let md = match fs::symlink_metadata(root) {
+        Ok(md) => md,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(SessionError::Io(e)),
+    };
+    if md.file_type().is_symlink() || !md.is_dir() {
+        return Err(SessionError::Unsafe {
+            path: root.into(),
+            reason: format!("{} is not a directory", root.display()),
+        });
+    }
+    if md.uid() != uid {
+        return Err(SessionError::Unsafe {
+            path: root.into(),
+            reason: format!(
+                "{} is owned by uid {}, expected {uid}",
+                root.display(),
+                md.uid()
+            ),
+        });
+    }
+    if md.mode() & 0o077 != 0 {
+        return Err(SessionError::Unsafe {
+            path: root.into(),
+            reason: format!(
+                "{} has mode {:o}, expected 0700",
+                root.display(),
+                md.mode() & 0o777
+            ),
+        });
+    }
+    Ok(true)
+}
+
 pub struct SessionDir {
     pub id: String,
     pub path: PathBuf,
@@ -694,6 +738,57 @@ mod tests {
         // wrong owner
         assert!(matches!(
             ensure_root(&real, uid() + 1),
+            Err(SessionError::Unsafe { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_existing_root_refuses_relative_path() {
+        assert!(matches!(
+            validate_existing_root(Path::new("relative/hisn"), uid()),
+            Err(SessionError::Unsafe { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_existing_root_missing_is_ok_false_and_not_created() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("hisn");
+        assert!(!validate_existing_root(&root, uid()).unwrap());
+        assert!(!root.exists(), "validator must not create the root");
+    }
+
+    #[test]
+    fn validate_existing_root_accepts_valid_0700_dir() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("hisn");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(validate_existing_root(&root, uid()).unwrap());
+    }
+
+    #[test]
+    fn validate_existing_root_refuses_symlink_to_dir() {
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(matches!(
+            validate_existing_root(&link, uid()),
+            Err(SessionError::Unsafe { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_existing_root_refuses_mode_0755_dir() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("hisn");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            validate_existing_root(&root, uid()),
             Err(SessionError::Unsafe { .. })
         ));
     }

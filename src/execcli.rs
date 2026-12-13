@@ -176,6 +176,26 @@ pub fn seat_material(
     Ok((token, declare))
 }
 
+/// Like [`seat_material`], but reads the protocol revision directly from
+/// `dir`'s `session.json` without re-resolving the session by name/arg.
+pub fn seat_material_at(
+    dir: &std::path::Path,
+    session_label: &str,
+    token_file: Option<&std::path::Path>,
+) -> Result<(Option<String>, Option<u32>)> {
+    let token = seat_token(token_file)?;
+    let revision = crate::sessionmeta::read(dir).and_then(|m| m.protocol_revision);
+    if token.is_some() && !revision.is_some_and(|r| r >= 3) {
+        bail!(
+            "session {session_label} predates seat credentials (protocol revision < 3); not sent"
+        );
+    }
+    let declare = revision
+        .filter(|r| *r >= 3)
+        .map(|_| crate::sessionmeta::PROTOCOL_VERSION);
+    Ok((token, declare))
+}
+
 /// How the program ended, from the client's point of view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Finish {
@@ -1687,9 +1707,9 @@ mod tests {
     }
 
     #[test]
-    fn declared_version_stays_3_revision_is_4() {
+    fn declared_version_stays_3_revision_is_5() {
         assert_eq!(crate::sessionmeta::PROTOCOL_VERSION, 3);
-        assert_eq!(crate::sessionmeta::PROTOCOL_REVISION, 4);
+        assert_eq!(crate::sessionmeta::PROTOCOL_REVISION, 5);
         assert_eq!(crate::sessionmeta::DETACH_REVISION, 4);
         // An existing command declares 3 against a session of revision >= 3.
         let _ = seat_material; // (reads the live session dir; covered by the byte tests in A4)

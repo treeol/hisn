@@ -3138,7 +3138,43 @@ impl Handler for Ctl {
                 text,
                 client: _,
             } => self.sh.do_note(&auth, &client, &kind, &text),
-            Request::Kill { signal, client: _ } => {
+            Request::Kill {
+                signal,
+                incarnation,
+                client: _,
+            } => {
+                if let Some(req_inc) = incarnation.as_deref() {
+                    if req_inc.is_empty() {
+                        self.sh.log_client(
+                            "kill",
+                            "refused",
+                            None,
+                            None,
+                            Some("empty incarnation"),
+                            &client,
+                            false,
+                        );
+                        return err(control::E_BAD_REQUEST, "incarnation must not be empty");
+                    }
+                    if req_inc != self.sh.incarnation {
+                        self.sh.log_client(
+                            "kill",
+                            "refused",
+                            None,
+                            None,
+                            Some("incarnation mismatch"),
+                            &client,
+                            false,
+                        );
+                        return err(
+                            control::E_INCARNATION_MISMATCH,
+                            format!(
+                                "session incarnation mismatch: requested {req_inc}, live {}",
+                                self.sh.incarnation
+                            ),
+                        );
+                    }
+                }
                 self.sh
                     .log_client("kill", "request", None, None, Some(&signal), &client, true);
                 match control::parse_signal(&signal) {
@@ -4844,6 +4880,7 @@ fn run_supervisor_inner(
             declared_env_disk.insert(k, v);
         }
     }
+    let incarnation = execlog::new_incarnation();
     let prepared = (|| -> Result<()> {
         if let Some(n) = &name {
             crate::registry::write_name_file(&tmp.path, n)?;
@@ -4859,6 +4896,7 @@ fn run_supervisor_inner(
                 Network::Open => "open",
             },
         );
+        meta.incarnation = Some(incarnation.clone());
         meta.env_declared = declared_env_disk.clone();
         // 0.5.0 (A1): record the supervisor's own version (information only)
         // and its protocol revision (the number the CLI actually compares)
@@ -4934,6 +4972,7 @@ fn run_supervisor_inner(
             host_services: &prep.host_services,
             ssh: prep.ssh.as_ref(),
             session_id: &id,
+            incarnation,
             declared_env: &declared_env,
             ready_fd,
             limits: prep.limits,
@@ -4969,6 +5008,16 @@ fn run_supervisor_inner(
         if let Some(n) = &name {
             let _lock = crate::registry::Lock::take(&reg_root, uid)?;
             let _ = crate::registry::release(&reg_root, n, &id);
+        }
+    } else if name.is_some()
+        && sessionmeta::read(&sdir.path).is_some_and(|m| m.state == sessionmeta::State::Stopped)
+    {
+        // A cleanly stopped session releases its name immediately (the dir
+        // and session.json are kept for inspection/restart); crashed or
+        // failed sessions keep their name until pruned/killed. Best
+        // effort: a release failure must not abort the end message or code.
+        if let Err(e) = crate::registry::release_session_name(&reg_root, &sdir.path, &id, uid) {
+            tracing::warn!("failed to release stopped session name for {id}: {e}");
         }
     }
     result?;
@@ -5082,6 +5131,7 @@ struct SessionStart<'a> {
     host_services: &'a [profile::HostService],
     ssh: Option<&'a profile::SshConfig>,
     session_id: &'a str,
+    incarnation: String,
     declared_env: &'a std::collections::BTreeMap<String, String>,
     ready_fd: Option<OwnedFd>,
     /// 0.7.0: effective session limits (plan §5). `Limits::none()`
@@ -5188,6 +5238,7 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
         host_services,
         ssh,
         session_id,
+        incarnation,
         declared_env,
         ready_fd,
         limits,
@@ -5422,6 +5473,7 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
         ssh,
         ssh_upstream: prepared.ssh_upstream,
         session_id,
+        incarnation,
         listener: Some(listener),
     })?;
     let shared = control.shared;
@@ -6375,6 +6427,7 @@ struct SessionControlArgs<'a> {
     /// 0.6.7: resolved upstream from prepare (never re-read from the env).
     ssh_upstream: Option<String>,
     session_id: &'a str,
+    incarnation: String,
     /// The listener, bound at publish time. `None` only for the
     /// (currently nonexistent) case of start_control being called
     /// without run_supervisor_inner — the bind fallback is kept
@@ -6425,7 +6478,7 @@ fn start_control(a: &mut SessionControlArgs<'_>) -> Result<SessionControl> {
         exec_rules: a.exec_rules.take().expect("exec rules moved into control"),
         spawn_gate: RwLock::new(()),
         exec_table: Mutex::new(ExecTable::default()),
-        incarnation: execlog::new_incarnation(),
+        incarnation: a.incarnation.clone(),
         detached: execlog::Registry::default(),
         detach_slots: execlog::Slots::new(execlog::MAX_DETACHED),
         stop_ended: Mutex::new(Vec::new()),
@@ -7146,6 +7199,21 @@ impl Drop for RawTerm {
 
 // ----------------------------------------------------------- client commands
 
+/// The control socket for a session directory given directly, verifying
+/// the directory is a real directory owned by the current user.
+pub fn socket_for_dir(dir: &Path, session_label: &str) -> Result<PathBuf> {
+    let uid = rustix::process::getuid().as_raw();
+    use std::os::unix::fs::MetadataExt;
+    let md = fs::symlink_metadata(dir)?;
+    if md.file_type().is_symlink() || !md.is_dir() {
+        bail!("session {session_label} directory is not a real directory");
+    }
+    if md.uid() != uid {
+        bail!("session {session_label} belongs to another user");
+    }
+    Ok(dir.join("control.sock"))
+}
+
 /// Locate the control socket of a session or fail with a clear message.
 /// Resolve a `--session` argument (id or name) to its control socket.
 pub fn socket_for(session_arg: &str) -> Result<PathBuf> {
@@ -7154,16 +7222,17 @@ pub fn socket_for(session_arg: &str) -> Result<PathBuf> {
     let reg_root = crate::registry::registry_root(uid);
     let id = session::resolve_session_arg(&roots, &reg_root, session_arg)?;
     let dir = session::find_session(&roots, &id)?;
-    use std::os::unix::fs::MetadataExt;
-    if fs::metadata(&dir)?.uid() != uid {
-        bail!("session {session_arg} belongs to another user");
-    }
-    Ok(dir.join("control.sock"))
+    socket_for_dir(&dir, session_arg)
 }
 
 pub fn client_request(session_arg: &str, req: &Value) -> Result<Value> {
     let sock = socket_for(session_arg)?;
     control::request(&sock, req).with_context(|| format!("talking to session {session_arg}"))
+}
+
+pub fn client_request_at(dir: &Path, session_label: &str, req: &Value) -> Result<Value> {
+    let sock = socket_for_dir(dir, session_label)?;
+    control::request(&sock, req).with_context(|| format!("talking to session {session_label}"))
 }
 
 #[cfg(test)]

@@ -183,23 +183,68 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
             let uid = rustix::process::getuid().as_raw();
             let roots =
                 session::runtime_roots(std::env::var("XDG_RUNTIME_DIR").ok().as_deref(), uid);
-            // 0.7.0 Gate B2 (second round): stale-scope cleanup
-            // from the same site as stale dir cleanup (F9).
-            hisn::limits::cleanup_stale(&roots, uid);
             let reg_root = hisn::registry::registry_root(uid);
             let id = session::resolve_session_arg(&roots, &reg_root, &a.session)?;
             let dir = session::find_session(&roots, &id)?;
             if session::is_stale(&dir) {
+                if let Some(inc) = a.incarnation.as_deref()
+                    && let Err((code, msg)) = check_meta_incarnation(&dir, inc, false)
+                {
+                    return print_response(&json!({"ok": false, "error": code, "message": msg}));
+                }
+                // 0.7.0 Gate B2 (second round): stale-scope cleanup
+                // from the same site as stale dir cleanup (F9),
+                // now only after any incarnation guard has passed.
+                hisn::limits::cleanup_stale(&roots, uid);
+                let active_name = hisn::registry::name_of(&dir)
+                    .or_else(|| hisn::sessionmeta::read(&dir).and_then(|m| m.name));
                 session::remove_safe(&dir, uid).map_err(|e| {
-                    anyhow::Error::msg(format!("cannot remove stale session {}: {e}", a.session))
+                    anyhow::Error::msg(format!("cannot remove stale session {id}: {e}"))
                 })?;
-                eprintln!("session {} was stale; removed", a.session);
+                if let Some(nm) = active_name {
+                    match hisn::registry::Lock::take(&reg_root, uid) {
+                        Ok(_lock) => {
+                            if let Err(e) = hisn::registry::release(&reg_root, &nm, &id) {
+                                eprintln!(
+                                    "hisn: warning: failed to release name {nm} for {id}: {e}"
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("hisn: warning: failed to release name {nm} for {id}: {e}");
+                        }
+                    }
+                }
+                eprintln!("removed stale session {id}");
                 return Ok(ExitCode::SUCCESS);
             }
-            let r = client_request_with_seat(
-                &a.session,
-                json!({"op":"kill","signal":a.signal}),
+            if let Some(inc) = a.incarnation.as_deref()
+                && let Err((code, msg)) = check_meta_incarnation(&dir, inc, true)
+            {
+                return print_response(&json!({"ok": false, "error": code, "message": msg}));
+            }
+            // 0.7.0 Gate B2 (second round): stale-scope cleanup
+            // from the same site as stale dir cleanup (F9).
+            hisn::limits::cleanup_stale(&roots, uid);
+            let mut req = json!({"op": "kill", "signal": a.signal});
+            if let Some(inc) = a.incarnation.as_deref() {
+                if inc.is_empty() {
+                    return print_response(
+                        &json!({"ok": false, "error": hisn::control::E_BAD_REQUEST, "message": "incarnation must not be empty"}),
+                    );
+                }
+                if let Some(obj) = req.as_object_mut() {
+                    obj.insert("incarnation".into(), json!(inc));
+                }
+            }
+            let r = client_request_at_with_seat(
+                &dir,
+                &id,
+                req,
                 a.seat_token_file.as_deref(),
+                a.incarnation
+                    .as_ref()
+                    .map(|_| hisn::sessionmeta::INCARNATION_REVISION),
             )?;
             print_response(&r)
         }
@@ -234,6 +279,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
                 a.name_prefix.as_deref(),
                 a.dry_run,
                 a.seat_token_file.as_deref(),
+                a.runtime_root.as_deref(),
             ),
         ),
         Command::Rootfs { command } => match command {
@@ -356,6 +402,68 @@ fn client_request_with_seat(
         obj.insert("client".into(), client);
     }
     supervisor::client_request(session, &req)
+}
+
+fn client_request_at_with_seat(
+    dir: &Path,
+    session_label: &str,
+    mut req: Value,
+    token_file: Option<&Path>,
+    min_protocol_version: Option<u32>,
+) -> Result<Value> {
+    let (token, declare) = execcli::seat_material_at(dir, session_label, token_file)?;
+    let effective_rev = match min_protocol_version {
+        Some(min_rev) => Some(declare.unwrap_or(min_rev).max(min_rev)),
+        None => declare,
+    };
+    if let Some(client) = execcli::client_field(None, token.as_deref(), effective_rev)
+        && let Some(obj) = req.as_object_mut()
+    {
+        obj.insert("client".into(), client);
+    }
+    supervisor::client_request_at(dir, session_label, &req)
+}
+
+fn check_meta_incarnation(
+    dir: &Path,
+    expected: &str,
+    check_rev: bool,
+) -> Result<(), (&'static str, String)> {
+    if expected.is_empty() {
+        return Err((
+            hisn::control::E_BAD_REQUEST,
+            "incarnation must not be empty".into(),
+        ));
+    }
+    let Some(meta) = hisn::sessionmeta::read(dir) else {
+        return Err((
+            hisn::control::E_INCARNATION_MISMATCH,
+            "session metadata missing or unreadable; refusing guarded operation".into(),
+        ));
+    };
+    if check_rev {
+        let rev = meta.protocol_revision.unwrap_or(1);
+        if rev < hisn::sessionmeta::INCARNATION_REVISION {
+            return Err((
+                hisn::control::E_VERSION,
+                format!(
+                    "session protocol_revision {rev} does not support --incarnation (requires {})",
+                    hisn::sessionmeta::INCARNATION_REVISION
+                ),
+            ));
+        }
+    }
+    match meta.incarnation.as_deref() {
+        Some(actual) if actual == expected => Ok(()),
+        Some(actual) => Err((
+            hisn::control::E_INCARNATION_MISMATCH,
+            format!("session incarnation mismatch: requested {expected}, actual {actual}"),
+        )),
+        None => Err((
+            hisn::control::E_INCARNATION_MISMATCH,
+            "session has no recorded incarnation; refusing guarded operation".into(),
+        )),
+    }
 }
 
 /// The workspace id for `hisn seat`.
@@ -503,6 +611,7 @@ fn print_response(r: &Value) -> Result<ExitCode> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ls(
     session_id: Option<&str>,
     json_out: bool,
@@ -511,20 +620,43 @@ fn ls(
     name_prefix: Option<&str>,
     dry_run: bool,
     seat_token_file: Option<&Path>,
+    runtime_root: Option<&Path>,
 ) -> Result<ExitCode> {
     let uid = rustix::process::getuid().as_raw();
-    let roots = session::runtime_roots(std::env::var("XDG_RUNTIME_DIR").ok().as_deref(), uid);
+    let roots = if let Some(dir) = runtime_root {
+        let exists = session::validate_existing_root(dir, uid)?;
+        if exists {
+            vec![dir.to_path_buf()]
+        } else {
+            Vec::new()
+        }
+    } else {
+        session::runtime_roots(std::env::var("XDG_RUNTIME_DIR").ok().as_deref(), uid)
+    };
     // 0.7.0 (plan §3, F9): stale-scope cleanup runs from
     // --prune/--purge, Kill, and the limits start path only —
     // never from a bare listing. `ls --json` must not call
     // systemctl (it adds latency and can block on a hung user
     // manager). cleanup_stale is timeout-bounded (5 s).
-    if prune || purge {
+    if (prune || purge) && !dry_run && runtime_root.is_none() {
         hisn::limits::cleanup_stale(&roots, uid);
     }
     match session_id {
         Some(id) => {
-            let r = client_request_with_seat(id, json!({"op":"list"}), seat_token_file)?;
+            let r = if runtime_root.is_some() {
+                let reg_root = hisn::registry::registry_root(uid);
+                let resolved_id = session::resolve_session_arg(&roots, &reg_root, id)?;
+                let dir = session::find_session(&roots, &resolved_id)?;
+                client_request_at_with_seat(
+                    &dir,
+                    &resolved_id,
+                    json!({"op": "list"}),
+                    seat_token_file,
+                    None,
+                )?
+            } else {
+                client_request_with_seat(id, json!({"op": "list"}), seat_token_file)?
+            };
             if json_out || r["ok"] != true {
                 return print_response(&r);
             }
@@ -581,6 +713,8 @@ fn ls(
                     return Ok(ExitCode::SUCCESS);
                 }
 
+                let mut removed_named: Vec<(String, String)> = Vec::new();
+                let mut release_err = false;
                 for (n, p) in &candidates {
                     // Check twice 300 ms apart to avoid racing a live session
                     // mid-shutdown.
@@ -591,10 +725,17 @@ fn ls(
                     if !session::is_stale(p) {
                         continue;
                     }
+                    let active_name = hisn::registry::name_of(p)
+                        .or_else(|| hisn::sessionmeta::read(p).and_then(|m| m.name));
                     if purge {
                         // --purge: skip archival, just remove.
                         match session::remove_safe(p, uid) {
-                            Ok(()) => eprintln!("{n} stale; purged (no archive)"),
+                            Ok(()) => {
+                                eprintln!("{n} stale; purged (no archive)");
+                                if let Some(nm) = active_name {
+                                    removed_named.push((nm, n.clone()));
+                                }
+                            }
                             Err(e) => {
                                 tracing::warn!("purge {n}: removal refused: {e}");
                                 eprintln!("{n} stale; removal refused: {e}");
@@ -610,7 +751,12 @@ fn ls(
                         continue;
                     }
                     match session::remove_safe(p, uid) {
-                        Ok(()) => eprintln!("{n} stale; archived and removed"),
+                        Ok(()) => {
+                            eprintln!("{n} stale; archived and removed");
+                            if let Some(nm) = active_name {
+                                removed_named.push((nm, n.clone()));
+                            }
+                        }
                         Err(e) => {
                             tracing::warn!("prune {n}: removal refused: {e}");
                             eprintln!("{n} stale; removal refused: {e}");
@@ -619,11 +765,35 @@ fn ls(
                 }
                 // Reconcile the name index with what is on disk (step 1c).
                 let reg_root = hisn::registry::registry_root(uid);
-                if let Ok(_lock) = hisn::registry::Lock::take(&reg_root, uid) {
+                if runtime_root.is_some() {
+                    if !removed_named.is_empty() {
+                        match hisn::registry::Lock::take(&reg_root, uid) {
+                            Ok(_lock) => {
+                                for (nm, id) in &removed_named {
+                                    if let Err(e) = hisn::registry::release(&reg_root, nm, id) {
+                                        eprintln!(
+                                            "hisn: failed to release name {nm:?} for {id}: {e}"
+                                        );
+                                        release_err = true;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "hisn: failed to lock name registry for scoped prune release: {e}"
+                                );
+                                release_err = true;
+                            }
+                        }
+                    }
+                } else if let Ok(_lock) = hisn::registry::Lock::take(&reg_root, uid) {
                     match hisn::registry::repair(&reg_root, &roots) {
                         Ok(n) => eprintln!("name index repaired: {n} name(s)"),
                         Err(e) => eprintln!("name index repair failed: {e}"),
                     }
+                }
+                if release_err {
+                    return Ok(ExitCode::FAILURE);
                 }
                 return Ok(ExitCode::SUCCESS);
             }
@@ -642,12 +812,18 @@ fn ls(
                         // from the supervisor (session.json cannot carry them);
                         // a stopped/crashed session has neither.
                         let (clients, execs, services, supervisor_pid, incarnation) = if *live {
-                            live_session_view_pid(n)
+                            live_session_view_pid(p, n)
                         } else {
-                            (Vec::new(), Vec::new(), Vec::new(), None, None)
+                            (
+                                Vec::new(),
+                                Vec::new(),
+                                Vec::new(),
+                                None,
+                                meta.as_ref().and_then(|m| m.incarnation.clone()),
+                            )
                         };
                         let journal_failures = if *live {
-                            live_journal_failures(n)
+                            live_journal_failures(p, n)
                         } else {
                             None
                         };
@@ -664,9 +840,9 @@ fn ls(
                         );
                         if let Some(o) = v.as_object_mut() {
                             o.insert("supervisor_pid".into(), json!(supervisor_pid));
-                            // 0.6.4: the supervisor's incarnation (additive;
-                            // null from a supervisor older than 0.6.4 and for
-                            // a session that is not live).
+                            // 0.6.4+: the session's incarnation (from live
+                            // `sessioninfo`, or persisted `session.json` for
+                            // non-live revision-5+ sessions; null for older).
                             o.insert("incarnation".into(), json!(incarnation));
                         }
                         v
@@ -701,7 +877,7 @@ fn ls(
                     // 0.4.1 step 3: CLIENTS is the live connection count (0 for
                     // a stopped/crashed session), not the historical members.
                     let clients = if live {
-                        live_session_view(&n).0.len().to_string()
+                        live_session_view(&p, &n).0.len().to_string()
                     } else {
                         "0".into()
                     };
@@ -723,8 +899,8 @@ fn ls(
 /// 0.4.1 step 3: ask a live session's supervisor for its clients and execs.
 /// Returns `(clients, execs, services)`; empty on any error (a session that
 /// stopped between `is_live` and the request simply has none).
-fn live_session_view(session: &str) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
-    let (c, e, s, _, _) = live_session_view_pid(session);
+fn live_session_view(dir: &Path, session: &str) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+    let (c, e, s, _, _) = live_session_view_pid(dir, session);
     (c, e, s)
 }
 
@@ -732,6 +908,7 @@ fn live_session_view(session: &str) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
 /// `sessioninfo` reply (`None` from a supervisor older than 0.6.3).
 #[allow(clippy::type_complexity)]
 fn live_session_view_pid(
+    dir: &Path,
     session: &str,
 ) -> (
     Vec<Value>,
@@ -740,7 +917,7 @@ fn live_session_view_pid(
     Option<u64>,
     Option<String>,
 ) {
-    let r = match supervisor::client_request(session, &json!({"op":"sessioninfo"})) {
+    let r = match supervisor::client_request_at(dir, session, &json!({"op":"sessioninfo"})) {
         Ok(r) if r["ok"] == true => r,
         _ => return (Vec::new(), Vec::new(), Vec::new(), None, None),
     };
@@ -756,8 +933,8 @@ fn live_session_view_pid(
 
 /// The `journal_failures` count reported by a live session's `sessioninfo`
 /// (0.5.0, B4). `None` for a session that does not report it (pre-0.5.0).
-fn live_journal_failures(session: &str) -> Option<u64> {
-    let r = supervisor::client_request(session, &json!({"op":"sessioninfo"})).ok()?;
+fn live_journal_failures(dir: &Path, session: &str) -> Option<u64> {
+    let r = supervisor::client_request_at(dir, session, &json!({"op":"sessioninfo"})).ok()?;
     if r["ok"] != true {
         return None;
     }
@@ -1344,10 +1521,27 @@ fn stop_cmd(a: hisn::cli::StopArgs) -> Result<ExitCode> {
     let reg_root = hisn::registry::registry_root(uid);
     let id = session::resolve_session_arg(&roots, &reg_root, &a.session)?;
     let dir = session::find_session(&roots, &id)?;
-    if session::is_stale(&dir) {
+    let stale = session::is_stale(&dir);
+    if let Some(inc) = a.incarnation.as_deref()
+        && let Err((code, msg)) = check_meta_incarnation(&dir, inc, !stale)
+    {
+        if a.json {
+            eprintln!("{}", error_object(code, &msg));
+        } else {
+            eprintln!("hisn: {code}: {msg}");
+        }
+        return Ok(ExitCode::from(EXIT_INTERNAL));
+    }
+    if stale {
         // 0.4.1 step 6: a session that is not live is not "stopped" by
         // this command. Report it accurately and exit 0 (nothing to
         // do, not an error), never claiming to have stopped it.
+        if hisn::sessionmeta::read(&dir)
+            .is_some_and(|m| m.state == hisn::sessionmeta::State::Stopped)
+            && let Err(e) = hisn::registry::release_session_name(&reg_root, &dir, &id, uid)
+        {
+            eprintln!("hisn: warning: failed to release stopped session name for {id}: {e}");
+        }
         let label = match hisn::sessionmeta::read(&dir).map(|m| m.state) {
             Some(hisn::sessionmeta::State::Stopped) => "already stopped",
             _ => "crashed, no supervisor",
@@ -1363,25 +1557,32 @@ fn stop_cmd(a: hisn::cli::StopArgs) -> Result<ExitCode> {
     // only after the session is observed to have exited. A kill that
     // fails leaves "stopping". Same function as idle expiry.
     struct Client<'a> {
-        session: &'a str,
         dir: &'a Path,
-        /// The client object for the kill request (seat credential
-        /// when one is configured; absent otherwise, 0.5.0 shape).
-        client: Option<Value>,
+        id: &'a str,
+        token_file: Option<&'a Path>,
+        incarnation: Option<&'a str>,
         /// 0.4.1 step 2: a pidfd on the session's supervisor, when it
         /// can be opened and still matches supervisor.pid's starttime.
         /// The stop wait blocks on it instead of polling every 100 ms.
         pidfd: Option<std::os::fd::OwnedFd>,
     }
     impl hisn::lifecycle::StopTarget for Client<'_> {
-        fn signal(&self, _sig: i32) -> Result<(), String> {
-            let mut req = json!({"op":"kill","signal":"TERM"});
-            if let Some(c) = &self.client
+        fn signal(&self, sig: i32) -> Result<(), String> {
+            let mut req = json!({"op": "kill", "signal": hisn::control::signal_name(sig)});
+            if let Some(inc) = self.incarnation
                 && let Some(obj) = req.as_object_mut()
             {
-                obj.insert("client".into(), c.clone());
+                obj.insert("incarnation".into(), json!(inc));
             }
-            let r = supervisor::client_request(self.session, &req).map_err(|e| format!("{e:#}"))?;
+            let r = client_request_at_with_seat(
+                self.dir,
+                self.id,
+                req,
+                self.token_file,
+                self.incarnation
+                    .map(|_| hisn::sessionmeta::INCARNATION_REVISION),
+            )
+            .map_err(|e| format!("{e:#}"))?;
             if r["ok"] == true {
                 Ok(())
             } else {
@@ -1409,9 +1610,10 @@ fn stop_cmd(a: hisn::cli::StopArgs) -> Result<ExitCode> {
         }
     });
     let target = Client {
-        session: &a.session,
         dir: &dir,
-        client: seat_client(&a.session, a.seat_token_file.as_deref())?,
+        id: &id,
+        token_file: a.seat_token_file.as_deref(),
+        incarnation: a.incarnation.as_deref(),
         pidfd: supervisor_pidfd,
     };
     let write_state = |st: hisn::sessionmeta::State| {
@@ -1422,13 +1624,19 @@ fn stop_cmd(a: hisn::cli::StopArgs) -> Result<ExitCode> {
             Ok(())
         }
     };
-    match hisn::lifecycle::stop_and_keep(
+    let outcome = hisn::lifecycle::stop_and_keep(
         &target,
         &hisn::lifecycle::SystemClock,
         hisn::lifecycle::StopPlan::CLIENT,
         &write_state,
         &|| {},
-    ) {
+    );
+    if outcome == hisn::lifecycle::StopOutcome::Stopped
+        && let Err(e) = hisn::registry::release_session_name(&reg_root, &dir, &id, uid)
+    {
+        eprintln!("hisn: warning: failed to release stopped session name for {id}: {e}");
+    }
+    match &outcome {
         hisn::lifecycle::StopOutcome::Stopped if !dir.is_dir() => {
             // The session ended on its own before the supervisor saw
             // the stop (natural completion won the race): removed.
@@ -2189,5 +2397,76 @@ mod ls_tests {
         assert!(hisn::sessionmeta::read(&d2).unwrap().workspace.is_none());
         std::fs::remove_dir_all(&d).unwrap();
         std::fs::remove_dir_all(&d2).unwrap();
+    }
+
+    fn write_incarnation_meta(
+        dir: &Path,
+        incarnation: Option<&str>,
+        protocol_revision: Option<u32>,
+    ) {
+        use hisn::sessionmeta::{Owner, SessionMeta};
+        let owner = Owner {
+            uid: 1000,
+            label: "local".into(),
+            client_id: "c".into(),
+            extra: std::collections::BTreeMap::new(),
+        };
+        let mut meta = SessionMeta::new("abc", None, owner, "/w", "none");
+        meta.incarnation = incarnation.map(str::to_owned);
+        meta.protocol_revision = protocol_revision;
+        meta.write_to(dir).unwrap();
+    }
+
+    #[test]
+    fn check_meta_incarnation_matching_is_ok() {
+        let d = tempfile::tempdir().unwrap();
+        write_incarnation_meta(d.path(), Some("inc-1"), Some(5));
+        assert!(super::check_meta_incarnation(d.path(), "inc-1", true).is_ok());
+    }
+
+    #[test]
+    fn check_meta_incarnation_mismatching_is_err() {
+        let d = tempfile::tempdir().unwrap();
+        write_incarnation_meta(d.path(), Some("inc-1"), Some(5));
+        let err = super::check_meta_incarnation(d.path(), "inc-2", true).unwrap_err();
+        assert_eq!(err.0, hisn::control::E_INCARNATION_MISMATCH);
+    }
+
+    #[test]
+    fn check_meta_incarnation_missing_field_is_mismatch() {
+        let d = tempfile::tempdir().unwrap();
+        write_incarnation_meta(d.path(), None, Some(5));
+        let err = super::check_meta_incarnation(d.path(), "inc-1", true).unwrap_err();
+        assert_eq!(err.0, hisn::control::E_INCARNATION_MISMATCH);
+    }
+
+    #[test]
+    fn check_meta_incarnation_missing_session_json_is_mismatch() {
+        let d = tempfile::tempdir().unwrap();
+        let err = super::check_meta_incarnation(d.path(), "inc-1", true).unwrap_err();
+        assert_eq!(err.0, hisn::control::E_INCARNATION_MISMATCH);
+    }
+
+    #[test]
+    fn check_meta_incarnation_empty_expected_is_bad_request() {
+        let d = tempfile::tempdir().unwrap();
+        write_incarnation_meta(d.path(), Some("inc-1"), Some(5));
+        let err = super::check_meta_incarnation(d.path(), "", true).unwrap_err();
+        assert_eq!(err.0, hisn::control::E_BAD_REQUEST);
+    }
+
+    #[test]
+    fn check_meta_incarnation_old_revision_with_check_rev_is_version_error() {
+        let d = tempfile::tempdir().unwrap();
+        write_incarnation_meta(d.path(), Some("inc-1"), Some(4));
+        let err = super::check_meta_incarnation(d.path(), "inc-1", true).unwrap_err();
+        assert_eq!(err.0, hisn::control::E_VERSION);
+    }
+
+    #[test]
+    fn check_meta_incarnation_old_revision_without_check_rev_matching_is_ok() {
+        let d = tempfile::tempdir().unwrap();
+        write_incarnation_meta(d.path(), Some("inc-1"), Some(4));
+        assert!(super::check_meta_incarnation(d.path(), "inc-1", false).is_ok());
     }
 }

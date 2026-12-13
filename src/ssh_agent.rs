@@ -36,6 +36,9 @@ use sha2::Digest;
 use crate::authz;
 use crate::journal::Journal;
 use crate::seats::Role;
+pub use crate::ssh_keys::{
+    AgentIdentity, ParsedSshKey, list_host_identities, parse_ssh_key_spec, resolve_ssh_key_spec,
+};
 
 /// 0.6.7: attribution of one proxy client. `seat`/`exec_id` are the
 /// resolved identity; `attributed` is the explicit marker (seat is null

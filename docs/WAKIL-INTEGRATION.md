@@ -156,3 +156,39 @@ sandbox.
 
 The `kvr-example` profile (`profiles/kvr-example.toml`) ships as a reference.
 `hisn ls --json` gains a `services` array: `[{name, pid, socket, state, exit}]`.
+
+## 6. SSH Git commit signing (`--git-sign`)
+
+Wakil can request opt-in, in-sandbox SSH commit signing at session start:
+
+```sh
+hisn run --git-sign --ssh-key <FP_OR_PUB_FILE> \
+  [--git-user-name <NAME>] [--git-user-email <EMAIL>] \
+  --session-id <agent> --detach -- <cmd>
+```
+
+`--ssh-key` accepts a `SHA256:...` fingerprint, an inline OpenSSH public
+key / `key::...` value, or a host `.pub` file path (<= 16 KiB; private keys
+rejected) and implies `--ssh-agent`, as does `--git-sign` (profile
+equivalent: `[ssh] git_sign = true`).
+
+**Key selection** under `--git-sign` is deterministic: hisn queries the
+upstream agent (`SSH_AGENTC_REQUEST_IDENTITIES`) pre-unshare; with an
+allowlist (`--ssh-key` / `[ssh] keys`) it selects the first allowlisted key
+and fails fast if absent from the upstream agent; with no allowlist it
+auto-selects when exactly 1 key is loaded (narrowing the proxy allowlist
+to that key) and fails fast on 0 or >1 keys.
+
+**Injection is zero-clobber:** hisn sets `GIT_CONFIG_COUNT` / `KEY_i` /
+`VALUE_i` in the session environment (inherited by `run` and `exec`) —
+`gpg.format=ssh`, `user.signingkey=key::<type> <base64>`,
+`commit.gpgsign=true`, `tag.gpgsign=true`. Git's `GIT_CONFIG_*` env vars
+take precedence over `~/.gitconfig` and `.git/config` for the session, so
+hisn never mutates `--home-persist` or `.git/config` (nor
+`/run/hisn/home/.gitconfig`). Identity precedence: explicit
+`--git-user-name` / `--git-user-email` > caller
+`GIT_AUTHOR_*` / `GIT_COMMITTER_*` env > host `git config --global --get
+user.name` / `user.email` fallback (non-interactive, silently skipped if
+absent). Caller-supplied `GIT_CONFIG_*` via `--env` / `policy.env_set` is
+appended after hisn's defaults, so Wakil overrides win. `allowed_signers`
+and `known_hosts` remain Wakil's responsibility (cwd-side config).

@@ -3415,7 +3415,7 @@ pub fn prepare(args: &RunArgs, uid: u32) -> Result<Prepared> {
     // profile: overrides/rootfs display need `home`/`net`/`rootfs`; the 0.3
     // surface and ssh move out. No field is cloned (before, `prepare`
     // cloned the whole profile and then four of its fields).
-    let risk_entries = match &profile_doc {
+    let mut risk_entries = match &profile_doc {
         Some(prof) => profile::compute_risks(prof),
         None => compute_risk_from_cli(args)?,
     };
@@ -3435,6 +3435,19 @@ pub fn prepare(args: &RunArgs, uid: u32) -> Result<Prepared> {
         }) => (services, forwards, host_services, ssh, limits, gpu),
         None => (Vec::new(), Vec::new(), Vec::new(), None, None, None),
     };
+    let ssh = crate::ssh_keys::merge_ssh_config(
+        ssh,
+        args.ssh_agent,
+        &args.ssh_keys,
+        args.git_sign,
+        args.ssh_agent_socket.as_deref(),
+    )?;
+    risk_entries.retain(|e| e.capability != "ssh-agent");
+    if let Some(ref s) = ssh
+        && s.agent
+    {
+        risk_entries.push(profile::ssh_risk_entry(s));
+    }
     // 0.7.0: merge the profile `[limits]` with the CLI flags
     // (plan §5). CLI wins per key. The effective limits are
     // carried in `Prepared::limits` and applied by the launcher
@@ -3900,6 +3913,11 @@ fn run_limits_scoped(
         network: args.network,
         allow_host_abstract_sockets: args.allow_host_abstract_sockets,
         ssh_agent_socket: args.ssh_agent_socket.clone(),
+        ssh_agent: args.ssh_agent,
+        ssh_keys: args.ssh_keys.clone(),
+        git_sign: args.git_sign,
+        git_user_name: args.git_user_name.clone(),
+        git_user_email: args.git_user_email.clone(),
         quiet_risk: args.quiet_risk,
         home_persist: args.home_persist.clone(),
         rootfs_path: args.rootfs_path.clone(),
@@ -5473,6 +5491,8 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
             declared_env,
             ssh,
             ssh_agent_socket: args.ssh_agent_socket.as_deref(),
+            git_user_name: args.git_user_name.as_deref(),
+            git_user_email: args.git_user_email.as_deref(),
             sdir,
         },
         &mut rules,
@@ -5598,6 +5618,7 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
         ssh_proxy_listener: prepared.ssh_proxy_listener,
         ssh,
         ssh_upstream: prepared.ssh_upstream,
+        ssh_allowed_keys: prepared.ssh_allowed_keys,
         session_id,
         incarnation,
         listener: Some(listener),
@@ -6077,6 +6098,8 @@ struct PreparedEnv {
     /// side). `start_control` reads this, never re-reads `SSH_AUTH_SOCK`,
     /// so a caller socket can never silently fall back to the default.
     ssh_upstream: Option<String>,
+    /// Effective normalized allowlist for the SSH agent proxy.
+    ssh_allowed_keys: Option<Vec<String>>,
 }
 
 struct PrepareEnvArgs<'a> {
@@ -6088,6 +6111,8 @@ struct PrepareEnvArgs<'a> {
     ssh: Option<&'a profile::SshConfig>,
     /// 0.6.7: `--ssh-agent-socket` (CLI wins over the profile key).
     ssh_agent_socket: Option<&'a str>,
+    git_user_name: Option<&'a str>,
+    git_user_email: Option<&'a str>,
     sdir: &'a SessionDir,
 }
 
@@ -6145,11 +6170,12 @@ fn prepare_session_env(a: &mut PrepareEnvArgs<'_>, rules: &mut Rules) -> Result<
     let ssh_agent_expose = "/run/ssh-agent.sock";
     let mut ssh_sock_expose: Option<&str> = None;
     let mut ssh_upstream: Option<String> = None;
-    // 0.6.7: the flag without `[ssh] agent = true` is an error, never a
-    // silent ignore (the caller would believe a chosen agent is in use
-    // while no proxy runs).
+    let mut ssh_allowed_keys: Option<Vec<String>> = None;
+    let mut git_selected: Option<crate::ssh_agent::AgentIdentity> = None;
     if a.ssh_agent_socket.is_some() && !(ssh.is_some_and(|c| c.agent)) {
-        anyhow::bail!("--ssh-agent-socket requires [ssh] agent = true in the profile");
+        anyhow::bail!(
+            "--ssh-agent-socket requires --ssh-agent, --ssh-key, --git-sign, or [ssh] agent = true"
+        );
     }
     if let Some(ssh_cfg) = ssh
         && ssh_cfg.agent
@@ -6162,6 +6188,14 @@ fn prepare_session_env(a: &mut PrepareEnvArgs<'_>, rules: &mut Rules) -> Result<
             )?,
         };
         crate::ssh_agent::check_host_agent(&host_auth_sock)?;
+        if ssh_cfg.git_sign {
+            let (selected, narrowed) =
+                crate::ssh_keys::select_git_signing_key(&host_auth_sock, &ssh_cfg.keys)?;
+            git_selected = Some(selected);
+            ssh_allowed_keys = Some(narrowed);
+        } else {
+            ssh_allowed_keys = Some(ssh_cfg.keys.clone());
+        }
         ssh_upstream = Some(host_auth_sock);
         let proxy_socket_path = sdir.path.join("ssh-agent.sock");
         ssh_proxy_listener = Some(
@@ -6181,7 +6215,14 @@ fn prepare_session_env(a: &mut PrepareEnvArgs<'_>, rules: &mut Rules) -> Result<
     // exec/attach (env::compose_session_env, unit-tested): scrub base
     // (env_pass, env_set, computed) < SSH_AUTH_SOCK < declared --env keys.
     // Computed names cannot appear in declared_env — run() refuses them.
-    let session_env = crate::env::compose_session_env(scrub, ssh_sock_expose, declared_env);
+    let mut session_env = crate::env::compose_session_env(scrub, ssh_sock_expose, declared_env);
+    let git_defaults = crate::ssh_keys::build_git_sign_env_defaults(
+        git_selected.as_ref(),
+        a.git_user_name,
+        a.git_user_email,
+        &session_env,
+    );
+    crate::env::apply_git_config_defaults(&mut session_env, &git_defaults)?;
     let exec_rules = ExecRules {
         env_pass: policy.env_pass.clone(),
         base_env: session_env.clone(),
@@ -6195,6 +6236,7 @@ fn prepare_session_env(a: &mut PrepareEnvArgs<'_>, rules: &mut Rules) -> Result<
         exec_rules,
         ssh_proxy_listener,
         ssh_upstream,
+        ssh_allowed_keys,
     })
 }
 
@@ -6552,6 +6594,8 @@ struct SessionControlArgs<'a> {
     ssh: Option<&'a profile::SshConfig>,
     /// 0.6.7: resolved upstream from prepare (never re-read from the env).
     ssh_upstream: Option<String>,
+    /// Effective normalized allowlist for the SSH agent proxy.
+    ssh_allowed_keys: Option<Vec<String>>,
     session_id: &'a str,
     incarnation: String,
     /// The listener, bound at publish time. `None` only for the
@@ -6690,8 +6734,12 @@ fn start_control(a: &mut SessionControlArgs<'_>) -> Result<SessionControl> {
         // env change after prepare must not change the upstream).
         let host_auth_sock = a.ssh_upstream.clone().unwrap_or_default();
         let ssh_keys = a
-            .ssh
-            .and_then(|c| if c.agent { Some(c.keys.clone()) } else { None })
+            .ssh_allowed_keys
+            .clone()
+            .or_else(|| {
+                a.ssh
+                    .and_then(|c| if c.agent { Some(c.keys.clone()) } else { None })
+            })
             .unwrap_or_default();
         // 0.6.7: sign records go through one bounded queue (clone_for_engine
         // shares an existing queue, so the control return handle and the
@@ -8477,6 +8525,11 @@ mod tests {
             network: None,
             allow_host_abstract_sockets: false,
             ssh_agent_socket: None,
+            ssh_agent: false,
+            ssh_keys: vec![],
+            git_sign: false,
+            git_user_name: None,
+            git_user_email: None,
             quiet_risk: false,
             home_persist: None,
             rootfs_path: None,
@@ -8547,6 +8600,11 @@ mod tests {
             network: Some(crate::cli::NetworkArg::Host),
             allow_host_abstract_sockets: false,
             ssh_agent_socket: None,
+            ssh_agent: false,
+            ssh_keys: vec![],
+            git_sign: false,
+            git_user_name: None,
+            git_user_email: None,
             quiet_risk: false,
             home_persist: None,
             rootfs_path: None,
@@ -8584,6 +8642,11 @@ mod tests {
             network: None,
             allow_host_abstract_sockets: false,
             ssh_agent_socket: None,
+            ssh_agent: false,
+            ssh_keys: vec![],
+            git_sign: false,
+            git_user_name: None,
+            git_user_email: None,
             quiet_risk: false,
             home_persist: None,
             rootfs_path: None,
@@ -8665,6 +8728,28 @@ mod tests {
         .unwrap();
         let prep = prepare(&test_policy_args(pol, cwd, vec![]), 1000).unwrap();
         assert!(check_prepared_trust(&prep).is_ok());
+    }
+
+    #[test]
+    fn prepare_emits_signing_risk_for_cli_ssh_flags() {
+        let d = tempfile::tempdir().unwrap();
+        let cwd = d.path().join("ws");
+        fs::create_dir_all(&cwd).unwrap();
+        let mut args = test_policy_args(PathBuf::new(), cwd, vec![]);
+        args.policy = None;
+        args.git_sign = true;
+        args.ssh_keys = vec!["SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU".into()];
+        let prep = prepare(&args, 1000).unwrap();
+        assert!(
+            prep.ssh
+                .as_ref()
+                .is_some_and(|s| s.agent && s.git_sign && s.keys.len() == 1)
+        );
+        assert!(
+            prep.risk_entries
+                .iter()
+                .any(|e| { e.capability == "ssh-agent" && e.label == profile::RiskLabel::Signing })
+        );
     }
 
     /// Test fake for [`SessionGuard`]: the kill/reap actions are injected

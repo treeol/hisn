@@ -34,6 +34,7 @@ pub mod session;
 pub mod sessionmeta;
 pub mod sig;
 pub mod ssh_agent;
+pub mod ssh_keys;
 pub mod supervisor;
 pub mod sys;
 pub mod workspace;

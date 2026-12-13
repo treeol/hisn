@@ -75,6 +75,57 @@ pub fn compose_session_env(
     vars
 }
 
+/// Prepend `defaults` to any `GIT_CONFIG_*` entries already in `vars`.
+///
+/// Git applies environment config in index order, with later entries
+/// winning, so writing defaults at the lowest indices lets caller-supplied
+/// pairs (already in `vars`) override them. A valueless caller entry
+/// (`GIT_CONFIG_VALUE_{i}` absent, a key-only entry in Git's syntax) keeps
+/// its absence. No-op when `defaults` is empty, leaving `vars` untouched.
+pub fn apply_git_config_defaults(
+    vars: &mut BTreeMap<String, String>,
+    defaults: &[(String, String)],
+) -> anyhow::Result<()> {
+    if defaults.is_empty() {
+        return Ok(());
+    }
+    const MAX_GIT_CONFIG_COUNT: usize = 1024;
+    let existing_count = match vars.get("GIT_CONFIG_COUNT") {
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) if n <= MAX_GIT_CONFIG_COUNT => n,
+            Ok(n) => anyhow::bail!("GIT_CONFIG_COUNT {n} exceeds limit {MAX_GIT_CONFIG_COUNT}"),
+            Err(_) => anyhow::bail!("invalid GIT_CONFIG_COUNT {raw:?}"),
+        },
+        None => 0,
+    };
+    let mut existing: Vec<(String, Option<String>)> = Vec::with_capacity(existing_count);
+    for i in 0..existing_count {
+        let key_name = format!("GIT_CONFIG_KEY_{i}");
+        let Some(key) = vars.remove(&key_name) else {
+            anyhow::bail!("missing {key_name}");
+        };
+        let value = vars.remove(&format!("GIT_CONFIG_VALUE_{i}"));
+        existing.push((key, value));
+    }
+    for (i, (k, v)) in defaults.iter().enumerate() {
+        vars.insert(format!("GIT_CONFIG_KEY_{i}"), k.clone());
+        vars.insert(format!("GIT_CONFIG_VALUE_{i}"), v.clone());
+    }
+    let existing_len = existing.len();
+    for (offset, (k, v)) in existing.into_iter().enumerate() {
+        let idx = defaults.len() + offset;
+        vars.insert(format!("GIT_CONFIG_KEY_{idx}"), k);
+        if let Some(v) = v {
+            vars.insert(format!("GIT_CONFIG_VALUE_{idx}"), v);
+        } else {
+            vars.remove(&format!("GIT_CONFIG_VALUE_{idx}"));
+        }
+    }
+    let total = defaults.len() + existing_len;
+    vars.insert("GIT_CONFIG_COUNT".into(), total.to_string());
+    Ok(())
+}
+
 /// Keep `PATH` entries that point into a tree mounted in the sandbox
 /// (`visible(path)`); fall back to [`DEFAULT_PATH`] if none survive.
 pub fn filter_path(host_path: Option<&str>, visible: impl Fn(&Path) -> bool) -> String {
@@ -423,5 +474,72 @@ mod tests {
             visible,
         );
         assert_eq!(e.vars["XDG_RUNTIME_DIR"], SANDBOX_RUNTIME_DIR);
+    }
+
+    #[test]
+    fn apply_git_config_defaults_noop_when_empty() {
+        // Even a malformed existing GIT_CONFIG_COUNT is left untouched:
+        // the empty-defaults check returns before any parsing.
+        let mut vars = BTreeMap::from([
+            ("GIT_CONFIG_COUNT".to_string(), "not-a-number".to_string()),
+            ("GIT_CONFIG_KEY_0".to_string(), "user.name".to_string()),
+            ("OTHER".to_string(), "kept".to_string()),
+        ]);
+        let before = vars.clone();
+        apply_git_config_defaults(&mut vars, &[]).expect("empty defaults are a no-op");
+        assert_eq!(vars, before);
+    }
+
+    #[test]
+    fn apply_git_config_defaults_injects_into_composed_env() {
+        let e = scrub(&pol(&[], &[]), HOST, "alice", visible);
+        let mut vars = compose_session_env(e, None, &BTreeMap::new());
+        assert!(!vars.contains_key("GIT_CONFIG_COUNT"));
+        let defaults = [
+            ("user.name".to_string(), "Sandbox".to_string()),
+            ("safe.directory".to_string(), "*".to_string()),
+        ];
+        apply_git_config_defaults(&mut vars, &defaults).expect("inject defaults");
+        assert_eq!(vars["GIT_CONFIG_COUNT"], "2");
+        assert_eq!(vars["GIT_CONFIG_KEY_0"], "user.name");
+        assert_eq!(vars["GIT_CONFIG_VALUE_0"], "Sandbox");
+        assert_eq!(vars["GIT_CONFIG_KEY_1"], "safe.directory");
+        assert_eq!(vars["GIT_CONFIG_VALUE_1"], "*");
+        // The rest of the composed environment is untouched.
+        assert_eq!(vars["HOME"], SANDBOX_HOME);
+        assert_eq!(vars["USER"], "alice");
+    }
+
+    #[test]
+    fn apply_git_config_defaults_appends_caller_overrides_after_defaults() {
+        // Caller pairs already in vars (from a declared --env snapshot):
+        // index 0 overrides the default key, index 1 is valueless.
+        let mut vars = BTreeMap::from([
+            ("GIT_CONFIG_COUNT".to_string(), "2".to_string()),
+            ("GIT_CONFIG_KEY_0".to_string(), "color.ui".to_string()),
+            ("GIT_CONFIG_VALUE_0".to_string(), "true".to_string()),
+            ("GIT_CONFIG_KEY_1".to_string(), "core.hooksPath".to_string()),
+        ]);
+        let defaults = [("color.ui".to_string(), "false".to_string())];
+        apply_git_config_defaults(&mut vars, &defaults).expect("prepend defaults");
+        assert_eq!(vars["GIT_CONFIG_COUNT"], "3");
+        // Default first, so the caller's later entry wins under Git's
+        // last-wins application order.
+        assert_eq!(vars["GIT_CONFIG_KEY_0"], "color.ui");
+        assert_eq!(vars["GIT_CONFIG_VALUE_0"], "false");
+        assert_eq!(vars["GIT_CONFIG_KEY_1"], "color.ui");
+        assert_eq!(vars["GIT_CONFIG_VALUE_1"], "true");
+        // The valueless caller entry stays valueless at its shifted index.
+        assert_eq!(vars["GIT_CONFIG_KEY_2"], "core.hooksPath");
+        assert!(!vars.contains_key("GIT_CONFIG_VALUE_2"));
+    }
+
+    #[test]
+    fn apply_git_config_defaults_rejects_malformed_count() {
+        let mut vars = BTreeMap::from([("GIT_CONFIG_COUNT".to_string(), "abc".to_string())]);
+        let defaults = [("user.name".to_string(), "Sandbox".to_string())];
+        let err = apply_git_config_defaults(&mut vars, &defaults)
+            .expect_err("malformed GIT_CONFIG_COUNT must be rejected");
+        assert_eq!(err.to_string(), "invalid GIT_CONFIG_COUNT \"abc\"");
     }
 }

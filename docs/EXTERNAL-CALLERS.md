@@ -368,6 +368,48 @@ degraded path. Identity listing (type 11) stays
 ungated; add/remove/lock keep today's tracing-only logging, and refused
 non-sign message types are not journaled.
 
+### Standalone SSH key interface and opt-in Git signing
+
+Standalone CLI flags allow the T1 agent proxy (and opt-in in-sandbox SSH
+Git signing) without a profile `[ssh]` section:
+
+- `--ssh-agent` — enable the agent proxy.
+- `--ssh-key <SPEC>` — repeatable; accepts a `SHA256:...` fingerprint, an
+  inline OpenSSH public key / `key::...` value, or a host `.pub` file path
+  (<= 16 KiB); private keys are rejected. Implies `--ssh-agent`.
+- `--git-sign` — enable SSH Git signing; implies `--ssh-agent`. The profile
+  equivalent is `[ssh] git_sign = true`.
+- `--git-user-name <NAME>` / `--git-user-email <EMAIL>` — Git identity for
+  signing (see precedence below).
+
+`--ssh-agent-socket` works with either profile `[ssh] agent = true` or CLI
+`--ssh-agent` / `--ssh-key` / `--git-sign` (superseding the earlier
+"flag without `[ssh] agent = true` is an error" note above).
+`RiskLabel::Signing` is always emitted whenever the SSH agent proxy is
+active.
+
+**Signing key selection under `--git-sign`** is deterministic: hisn queries
+the upstream agent with `SSH_AGENTC_REQUEST_IDENTITIES` pre-unshare. If
+allowlisted keys exist (`--ssh-key` / `[ssh] keys`), it selects the first
+allowlisted key, failing fast if that key is absent from the upstream
+agent. If the allowlist is empty, it auto-selects when exactly 1 key is
+loaded (narrowing the proxy allowlist to that key) and fails fast on 0 or
+>1 keys.
+
+**Zero-clobber `GIT_CONFIG_*` injection.** Under `--git-sign` (or
+`[ssh] git_sign = true`), hisn injects `GIT_CONFIG_COUNT` / `KEY_i` /
+`VALUE_i` into the session environment (inherited by both `run` and
+`exec`): `gpg.format=ssh`, `user.signingkey=key::<type> <base64>`,
+`commit.gpgsign=true`, `tag.gpgsign=true`. Git's `GIT_CONFIG_*` env vars
+take precedence over `~/.gitconfig` and `.git/config` for the session, so
+hisn never writes `/run/hisn/home/.gitconfig`. Identity precedence:
+explicit `--git-user-name` / `--git-user-email` > caller
+`GIT_AUTHOR_*` / `GIT_COMMITTER_*` env > host
+`git config --global --get user.name` / `user.email` fallback
+(non-interactive, silently skipped if absent). Caller-supplied
+`GIT_CONFIG_*` entries via `--env` / `policy.env_set` are appended after
+hisn's defaults so caller overrides win.
+
 ## Why a session ended
 
 `session/stop` carries `cause` and the status, `session/signal` records a

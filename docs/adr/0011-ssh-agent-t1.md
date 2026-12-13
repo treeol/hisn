@@ -81,3 +81,14 @@ another key fails. Without an allowlist, both keys are listed, and
 add/remove still fail. The host `SSH_AUTH_SOCK` path is not visible in the
 session. The proxy socket disappears with session teardown (skip if
 `ssh-agent` or `ssh-add` binary is missing).
+
+## Amendment — standalone SSH key interface and opt-in Git signing
+
+The invariant at lines 69–70 above is amended as follows. Standalone CLI
+flags (`--ssh-agent`, `--ssh-key <SPEC>`, `--git-sign`, `--git-user-name`,
+`--git-user-email`) and `[ssh] git_sign = true` now allow opt-in,
+zero-clobber SSH Git signing via `GIT_CONFIG_*` session environment
+variables (`gpg.format=ssh`, `user.signingkey=key::<type> <base64>`,
+`commit.gpgsign=true`, `tag.gpgsign=true`) without modifying
+`/run/hisn/home/.gitconfig`, `--home-persist`, or `.git/config`.
+`allowed_signers` and `known_hosts` remain the caller's responsibility.

@@ -310,6 +310,14 @@ impl Profile {
                     push("[ssh]: socket must be an absolute path".to_string());
                 }
             }
+            if ssh.git_sign && !ssh.agent {
+                push("[ssh]: git_sign = true requires agent = true".to_string());
+            }
+            for (i, k) in ssh.keys.iter().enumerate() {
+                if let Err(e) = crate::ssh_agent::parse_ssh_key_spec(k) {
+                    push(format!("[ssh]: keys[{i}]: {e}"));
+                }
+            }
         }
         if let Some(n) = &self.net
             && let Some(ns) = &n.nameservers
@@ -654,7 +662,8 @@ pub struct SshConfig {
     /// Start a filtering ssh-agent proxy inside the session.
     #[serde(default)]
     pub agent: bool,
-    /// Optional fingerprint allowlist (`SHA256:…`). Empty/absent = all keys.
+    /// Optional key allowlist (`SHA256:…` fingerprints or inline OpenSSH
+    /// public key lines). Empty/absent = all keys.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<String>,
     /// 0.6.7: caller-provided agent socket to proxy through. When `Some`,
@@ -663,6 +672,10 @@ pub struct SshConfig {
     /// Requires `agent = true`; validated to be an absolute path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socket: Option<String>,
+    /// Opt-in SSH Git commit/tag signing via `GIT_CONFIG_*` session env.
+    /// Requires `agent = true`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub git_sign: bool,
 }
 
 /// A `[[services]]` table: start a long-lived process inside the sandbox
@@ -1126,24 +1139,26 @@ pub fn compute_risks(profile: &Profile) -> Vec<RiskEntry> {
     if let Some(s) = &profile.ssh
         && s.agent
     {
-        let n_keys = s.keys.len();
-        let desc = if n_keys > 0 {
-            format!(
-                "the session can sign and authenticate with {n_keys} listed keys for its lifetime; \
-                 it cannot add, remove or extract keys"
-            )
-        } else {
-            "the session can sign and authenticate with all keys the host agent offers \
-             for its lifetime; it cannot add, remove or extract keys"
-                .to_string()
-        };
-        entries.push(RiskEntry {
-            capability: "ssh-agent".into(),
-            label: RiskLabel::Signing,
-            description: desc,
-        });
+        entries.push(ssh_risk_entry(s));
     }
     entries
+}
+
+/// Build the `RiskLabel::Signing` entry for an active SSH agent config.
+pub fn ssh_risk_entry(s: &SshConfig) -> RiskEntry {
+    let n_keys = s.keys.len();
+    let desc = if n_keys > 0 {
+        format!(
+            "the session can sign and authenticate with {n_keys} listed keys for its lifetime; it cannot add, remove or extract keys"
+        )
+    } else {
+        "the session can sign and authenticate with all keys the host agent offers for its lifetime; it cannot add, remove or extract keys".to_string()
+    };
+    RiskEntry {
+        capability: "ssh-agent".into(),
+        label: RiskLabel::Signing,
+        description: desc,
+    }
 }
 
 /// Compute the risk label for a `[[forward]]` socket.

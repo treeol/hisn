@@ -179,11 +179,26 @@ pub struct RunArgs {
     #[arg(long)]
     pub allow_host_abstract_sockets: bool,
     /// Caller-provided ssh-agent socket (0.6.7): proxy this agent instead
-    /// of the host's `SSH_AUTH_SOCK`. Requires `[ssh] agent = true` in the
-    /// profile; wins over the profile `[ssh] socket` key when both are set.
+    /// of the host's `SSH_AUTH_SOCK`. Requires `--ssh-agent`, `--ssh-key`,
+    /// `--git-sign`, or `[ssh] agent = true`; wins over `[ssh] socket`.
     /// Absolute path only.
     #[arg(long = "ssh-agent-socket", value_name = "PATH")]
     pub ssh_agent_socket: Option<String>,
+    /// Enable the sign-only T1 SSH agent proxy without needing a profile.
+    #[arg(long)]
+    pub ssh_agent: bool,
+    /// Allowlisted SSH key (`SHA256:...`, inline OpenSSH public key, or host `.pub` path). Repeatable; implies `--ssh-agent`.
+    #[arg(long = "ssh-key", value_name = "SPEC")]
+    pub ssh_keys: Vec<String>,
+    /// Enable zero-clobber SSH Git commit/tag signing via `GIT_CONFIG_*`. Implies `--ssh-agent`.
+    #[arg(long)]
+    pub git_sign: bool,
+    /// Explicit Git `user.name` injected via `GIT_CONFIG_*`.
+    #[arg(long = "git-user-name", value_name = "NAME")]
+    pub git_user_name: Option<String>,
+    /// Explicit Git `user.email` injected via `GIT_CONFIG_*`.
+    #[arg(long = "git-user-email", value_name = "EMAIL")]
+    pub git_user_email: Option<String>,
     /// Suppress risk label output on start.
     #[arg(long)]
     pub quiet_risk: bool,
@@ -291,6 +306,16 @@ impl RunArgs {
             && !p.starts_with('/')
         {
             return Err("--ssh-agent-socket must be an absolute path".to_string());
+        }
+        for (flag, val) in [
+            ("--git-user-name", self.git_user_name.as_deref()),
+            ("--git-user-email", self.git_user_email.as_deref()),
+        ] {
+            if let Some(v) = val
+                && (v.trim().is_empty() || v.contains(['\0', '\r', '\n']))
+            {
+                return Err(format!("{flag} must be a non-empty single line"));
+            }
         }
         // 0.7.0: `run --memory/--cpus/--pids` use the same grammar
         // and bounds as the profile `[limits]` keys (plan §5).

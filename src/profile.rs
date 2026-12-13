@@ -844,6 +844,17 @@ fn default_grace() -> u64 {
 ///
 /// Returns the resolved file path and whether it was found in
 /// `$HISN_PROFILES` or built-in (for trust checking).
+fn validate_hisn_profiles_dir(val: &str) -> Result<&Path> {
+    let dir = Path::new(val);
+    if val.is_empty() || !dir.is_absolute() {
+        bail!(
+            "E_PROFILE_UNTRUSTED: $HISN_PROFILES must be a non-empty absolute path, got {:?}",
+            val
+        );
+    }
+    Ok(dir)
+}
+
 pub fn resolve_profile_path(spec: &str) -> Result<(PathBuf, ProfileSource)> {
     if spec.contains('/') {
         let p = PathBuf::from(spec);
@@ -852,9 +863,10 @@ pub fn resolve_profile_path(spec: &str) -> Result<(PathBuf, ProfileSource)> {
         }
         return Ok((p, ProfileSource::Path));
     }
-    // Try $HISN_PROFILES/<spec>.toml
+    // Try $HISN_PROFILES/<spec>.toml (must be a non-empty absolute path).
     if let Ok(hisn_profiles) = std::env::var("HISN_PROFILES") {
-        let candidate = Path::new(&hisn_profiles).join(format!("{spec}.toml"));
+        let dir = validate_hisn_profiles_dir(&hisn_profiles)?;
+        let candidate = dir.join(format!("{spec}.toml"));
         if candidate.exists() {
             return Ok((candidate, ProfileSource::Env));
         }
@@ -909,15 +921,15 @@ pub fn check_profile_trust(
     // untrusted even if it declares a different session.cwd.
     let proc_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     match source {
-        ProfileSource::Path => {
+        ProfileSource::Path | ProfileSource::Env => {
             let canon = std::fs::canonicalize(profile_path).with_context(|| {
                 format!("canonicalizing profile path {}", profile_path.display())
             })?;
-            // Check against the process cwd (independent of the profile's
-            // own [policy]).
+            // Check against the process cwd for direct file paths (independent
+            // of the profile's own [policy]).
             let proc_cwd_canon = std::fs::canonicalize(&proc_cwd)
                 .with_context(|| format!("canonicalizing process cwd {}", proc_cwd.display()))?;
-            if canon.starts_with(&proc_cwd_canon) {
+            if source == ProfileSource::Path && canon.starts_with(&proc_cwd_canon) {
                 bail!(
                     "E_PROFILE_UNTRUSTED: profile {} lies under the process cwd {}",
                     canon.display(),
@@ -935,8 +947,9 @@ pub fn check_profile_trust(
                 );
             }
             for g in rw_grants {
-                let g_canon = std::fs::canonicalize(g)
-                    .with_context(|| format!("canonicalizing rw grant {}", g.display()))?;
+                let Ok(g_canon) = std::fs::canonicalize(g) else {
+                    continue;
+                };
                 if canon.starts_with(&g_canon) {
                     bail!(
                         "E_PROFILE_UNTRUSTED: profile {} lies under a rw grant {}",
@@ -947,7 +960,7 @@ pub fn check_profile_trust(
             }
             Ok(())
         }
-        ProfileSource::Env | ProfileSource::Builtin => Ok(()),
+        ProfileSource::Builtin => Ok(()),
     }
 }
 
@@ -1941,8 +1954,16 @@ version = "hisn-policy/v2"
         fs::create_dir(&cwd).unwrap();
         let profile = cwd.join("profile.toml");
         fs::write(&profile, "version = \"hisn-profile/v1\"\n").unwrap();
-        assert!(check_profile_trust(&profile, ProfileSource::Builtin, &cwd, &[],).is_ok());
-        assert!(check_profile_trust(&profile, ProfileSource::Env, &cwd, &[],).is_ok());
+        assert!(check_profile_trust(&profile, ProfileSource::Builtin, &cwd, &[]).is_ok());
+        assert!(
+            check_profile_trust(&profile, ProfileSource::Env, &cwd, &[])
+                .unwrap_err()
+                .to_string()
+                .contains("E_PROFILE_UNTRUSTED")
+        );
+        let outside = d.path().join("outside.toml");
+        fs::write(&outside, "version = \"hisn-profile/v1\"\n").unwrap();
+        assert!(check_profile_trust(&outside, ProfileSource::Env, &cwd, &[]).is_ok());
     }
 
     #[test]
@@ -1978,6 +1999,18 @@ version = "hisn-policy/v2"
         assert!(result.is_err());
         let msg = result.unwrap_err().to_string();
         assert!(msg.contains("E_PROFILE_NOTFOUND"), "{msg}");
+    }
+
+    #[test]
+    fn validate_hisn_profiles_dir_rejects_empty_and_relative() {
+        for bad in ["", ".", "profiles", "./profiles"] {
+            let err = validate_hisn_profiles_dir(bad).unwrap_err().to_string();
+            assert!(err.contains("E_PROFILE_UNTRUSTED"), "{bad:?}: {err}");
+        }
+        assert_eq!(
+            validate_hisn_profiles_dir("/etc/hisn/profiles").unwrap(),
+            Path::new("/etc/hisn/profiles")
+        );
     }
 
     #[test]

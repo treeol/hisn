@@ -165,6 +165,7 @@ mod tests {
             ro_binds: vec![],
             rw: vec![],
             mask: vec![],
+            strict_masks: false,
             grantable_rw: vec![],
             env_pass: pass.iter().map(|s| s.to_string()).collect(),
             env_set: set

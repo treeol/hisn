@@ -94,6 +94,12 @@ pub struct Mounts {
     pub mask: Vec<String>,
     /// Prefixes under which dynamic rw grants are allowed (Landlock write set).
     pub grantable_rw: Vec<String>,
+    /// Fail closed (`E_MASK_ABSENT`) if any `mounts.mask` path under a writable
+    /// tree (`cwd`, `mounts.rw`, or persistent `home`) does not exist on the host
+    /// at session start. When false (default), absent masks are skipped with a
+    /// warning because bind-mounting onto a non-existent path would mutate the
+    /// host workspace.
+    pub strict_masks: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -245,6 +251,8 @@ pub struct ResolvedPolicy {
     pub ro_binds: Vec<RoBind>,
     pub rw: Vec<PathBuf>,
     pub mask: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict_masks: bool,
     pub grantable_rw: Vec<PathBuf>,
     pub env_pass: Vec<String>,
     pub env_set: BTreeMap<String, String>,
@@ -649,6 +657,7 @@ impl Policy {
             ro_binds,
             rw,
             mask,
+            strict_masks: self.mounts.strict_masks,
             grantable_rw,
             env_pass: self.env.pass.clone(),
             env_set: self.env.set.clone(),

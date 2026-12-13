@@ -792,6 +792,7 @@ mod tests {
                     ro_binds: vec![],
                     rw: vec![],
                     mask: vec![],
+                    strict_masks: false,
                     grantable_rw: vec![],
                     env_pass: vec![],
                     env_set: Default::default(),

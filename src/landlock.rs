@@ -180,6 +180,7 @@ mod tests {
             ro_binds: vec![],
             rw: vec!["/data/out".into()],
             mask: vec![],
+            strict_masks: false,
             grantable_rw: vec!["/data/shared".into()],
             env_pass: vec![],
             env_set: Default::default(),

@@ -1026,6 +1026,27 @@ pub fn ancestors(target: &Path) -> Vec<PathBuf> {
     v
 }
 
+/// Return `policy.mask` paths absent from `facts.masks` that lie under a writable
+/// bound tree (`cwd`, `rw`, or persistent `Home::Path`).
+pub fn absent_writable_masks(policy: &ResolvedPolicy, facts: &HostFacts) -> Vec<PathBuf> {
+    let mut writable: Vec<&Path> = vec![policy.cwd.as_path()];
+    writable.extend(policy.rw.iter().map(PathBuf::as_path));
+    if let Home::Path(ref p) = policy.home {
+        writable.push(p.as_path());
+    }
+    let mut absent = Vec::new();
+    for m in &policy.mask {
+        if !facts.masks.contains_key(m)
+            && writable
+                .iter()
+                .any(|r| m.as_path() == *r || m.starts_with(r))
+        {
+            absent.push(m.clone());
+        }
+    }
+    absent
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1042,6 +1063,7 @@ mod tests {
             ro_binds: vec![],
             rw: vec![],
             mask: vec![],
+            strict_masks: false,
             grantable_rw: vec![],
             env_pass: vec![],
             env_set: Default::default(),
@@ -2016,5 +2038,30 @@ mod tests {
             vec![PathBuf::from("/a"), PathBuf::from("/a/b")]
         );
         assert!(ancestors(Path::new("/a")).is_empty());
+    }
+
+    #[test]
+    fn absent_writable_masks_filters_by_writable_trees() {
+        let mut p = pol("/work/p");
+        p.rw = vec!["/data/rw".into()];
+        p.ro = vec!["/opt/ro".into()];
+        p.home = Home::Path("/home/persist".into());
+        p.mask = vec![
+            "/work/p/.env".into(),
+            "/work/p/ok".into(),
+            "/data/rw/s".into(),
+            "/home/persist/.netrc".into(),
+            "/opt/ro/x".into(),
+        ];
+        let mut f = facts();
+        f.masks.insert(PathBuf::from("/work/p/ok"), EntryKind::File);
+        assert_eq!(
+            absent_writable_masks(&p, &f),
+            vec![
+                PathBuf::from("/work/p/.env"),
+                PathBuf::from("/data/rw/s"),
+                PathBuf::from("/home/persist/.netrc")
+            ]
+        );
     }
 }

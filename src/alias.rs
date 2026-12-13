@@ -99,6 +99,140 @@ pub enum Alias {
     Submount { tree: PathBuf, mountpoint: PathBuf },
 }
 
+/// A host tree bound into the sandbox at `dst` (recursively when `recursive` is true).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundTree {
+    pub src: PathBuf,
+    pub dst: PathBuf,
+    pub recursive: bool,
+}
+
+/// Whether a masked path hides a single file/symlink or an entire directory subtree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaskKind {
+    File,
+    Dir,
+}
+
+/// Why a policy mask is exposed through an unmasked mount alias.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MaskAlias {
+    /// A bound tree itself exposes a masked path's filesystem object at an
+    /// uncovered sandbox path.
+    Tree {
+        mask: PathBuf,
+        src: PathBuf,
+        dst: PathBuf,
+        exposed_at: PathBuf,
+    },
+    /// A submount inside a recursive bound tree exposes a masked path's
+    /// filesystem object at an uncovered sandbox path.
+    Submount {
+        mask: PathBuf,
+        src: PathBuf,
+        dst: PathBuf,
+        mountpoint: PathBuf,
+        exposed_at: PathBuf,
+    },
+}
+
+fn is_mask_covered(sandbox_path: &Path, masks: &[(PathBuf, MaskKind)]) -> bool {
+    masks.iter().any(|(m, kind)| match kind {
+        MaskKind::Dir => sandbox_path == m || sandbox_path.starts_with(m),
+        MaskKind::File => sandbox_path == m,
+    })
+}
+
+/// Check whether any bound tree (or submount inside a recursive bound tree)
+/// exposes a masked path's underlying `(dev, fs_path)` at a sandbox path not
+/// covered by `masks`. Fails closed (`Err`) if `mountinfo` cannot be parsed.
+pub fn check_mask_aliases(
+    mountinfo: &str,
+    masks: &[(PathBuf, MaskKind)],
+    binds: &[BoundTree],
+) -> Result<Option<MaskAlias>, String> {
+    if masks.is_empty() {
+        return Ok(None);
+    }
+    let entries = parse_mountinfo(mountinfo)?;
+    for (mask_path, mask_kind) in masks {
+        let Some((mdev, mfs)) = fs_location(&entries, mask_path) else {
+            continue;
+        };
+        for b in binds {
+            // Case 1: the bound tree `b.src` itself.
+            if let Some((bdev, bfs)) = fs_location(&entries, &b.src)
+                && bdev == mdev
+            {
+                if let Ok(rel) = mfs.strip_prefix(&bfs) {
+                    let exposed = if rel.as_os_str().is_empty() {
+                        b.dst.clone()
+                    } else {
+                        b.dst.join(rel)
+                    };
+                    if !is_mask_covered(&exposed, masks) {
+                        return Ok(Some(MaskAlias::Tree {
+                            mask: mask_path.clone(),
+                            src: b.src.clone(),
+                            dst: b.dst.clone(),
+                            exposed_at: exposed,
+                        }));
+                    }
+                } else if *mask_kind == MaskKind::Dir
+                    && bfs.starts_with(&mfs)
+                    && !is_mask_covered(&b.dst, masks)
+                {
+                    return Ok(Some(MaskAlias::Tree {
+                        mask: mask_path.clone(),
+                        src: b.src.clone(),
+                        dst: b.dst.clone(),
+                        exposed_at: b.dst.clone(),
+                    }));
+                }
+            }
+            // Case 2: submounts inside a recursive bound tree.
+            if b.recursive {
+                for e in &entries {
+                    if e.mountpoint != b.src && e.mountpoint.starts_with(&b.src) && e.dev == mdev {
+                        let Ok(sub_rel) = e.mountpoint.strip_prefix(&b.src) else {
+                            continue;
+                        };
+                        let sub_dst = b.dst.join(sub_rel);
+                        if let Ok(rel) = mfs.strip_prefix(&e.root) {
+                            let exposed = if rel.as_os_str().is_empty() {
+                                sub_dst.clone()
+                            } else {
+                                sub_dst.join(rel)
+                            };
+                            if !is_mask_covered(&exposed, masks) {
+                                return Ok(Some(MaskAlias::Submount {
+                                    mask: mask_path.clone(),
+                                    src: b.src.clone(),
+                                    dst: b.dst.clone(),
+                                    mountpoint: e.mountpoint.clone(),
+                                    exposed_at: exposed,
+                                }));
+                            }
+                        } else if *mask_kind == MaskKind::Dir
+                            && e.root.starts_with(&mfs)
+                            && !is_mask_covered(&sub_dst, masks)
+                        {
+                            return Ok(Some(MaskAlias::Submount {
+                                mask: mask_path.clone(),
+                                src: b.src.clone(),
+                                dst: b.dst.clone(),
+                                mountpoint: e.mountpoint.clone(),
+                                exposed_at: sub_dst,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Check `tree` (an absolute, canonical path about to be bound — recursively
 /// if `recursive`) against every runtime root. `Err(String)` means the
 /// mountinfo could not be interpreted: callers must reject (fail closed).
@@ -306,5 +440,78 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    fn bound(src: &str, dst: &str, recursive: bool) -> BoundTree {
+        BoundTree {
+            src: PathBuf::from(src),
+            dst: PathBuf::from(dst),
+            recursive,
+        }
+    }
+
+    #[test]
+    fn mask_alias_clean_when_only_bound_at_same_path() {
+        let masks = vec![(PathBuf::from("/home/u/proj/.env"), MaskKind::File)];
+        let binds = vec![bound("/home/u/proj", "/home/u/proj", false)];
+        assert_eq!(check_mask_aliases(BASE, &masks, &binds).unwrap(), None);
+    }
+
+    #[test]
+    fn mask_alias_catches_ro_rebind_to_different_dst() {
+        let masks = vec![(PathBuf::from("/home/u/proj/.env"), MaskKind::File)];
+        let binds = vec![
+            bound("/home/u/proj", "/home/u/proj", false),
+            bound("/home/u/proj", "/mnt/ro", false),
+        ];
+        let a = check_mask_aliases(BASE, &masks, &binds).unwrap();
+        assert!(
+            matches!(a, Some(MaskAlias::Tree { ref exposed_at, .. }) if exposed_at == Path::new("/mnt/ro/.env")),
+            "{a:?}"
+        );
+    }
+
+    #[test]
+    fn mask_alias_allows_when_rebind_dst_is_also_masked() {
+        let masks = vec![
+            (PathBuf::from("/home/u/proj/.env"), MaskKind::File),
+            (PathBuf::from("/mnt/ro/.env"), MaskKind::File),
+        ];
+        let binds = vec![
+            bound("/home/u/proj", "/home/u/proj", false),
+            bound("/home/u/proj", "/mnt/ro", false),
+        ];
+        assert_eq!(check_mask_aliases(BASE, &masks, &binds).unwrap(), None);
+    }
+
+    #[test]
+    fn mask_alias_catches_bind_inside_masked_dir() {
+        let masks = vec![(PathBuf::from("/home/u/proj/secrets"), MaskKind::Dir)];
+        let binds = vec![bound("/home/u/proj/secrets/sub", "/mnt/sub", false)];
+        let a = check_mask_aliases(BASE, &masks, &binds).unwrap();
+        assert!(
+            matches!(a, Some(MaskAlias::Tree { ref exposed_at, .. }) if exposed_at == Path::new("/mnt/sub")),
+            "{a:?}"
+        );
+    }
+
+    #[test]
+    fn mask_alias_catches_host_submount_alias_in_recursive_tree() {
+        let mi = format!("{BASE}60 20 8:2 /u/proj /opt/work/mirror rw - ext4 /dev/sda2 rw\n");
+        let masks = vec![(PathBuf::from("/home/u/proj/.env"), MaskKind::File)];
+        let binds = vec![bound("/opt/work", "/opt/work", true)];
+        let a = check_mask_aliases(&mi, &masks, &binds).unwrap();
+        assert!(
+            matches!(a, Some(MaskAlias::Submount { ref exposed_at, .. }) if exposed_at == Path::new("/opt/work/mirror/.env")),
+            "{a:?}"
+        );
+    }
+
+    #[test]
+    fn mask_alias_ignores_submount_for_non_recursive_bind() {
+        let mi = format!("{BASE}60 20 8:2 /u/proj /opt/work/mirror rw - ext4 /dev/sda2 rw\n");
+        let masks = vec![(PathBuf::from("/home/u/proj/.env"), MaskKind::File)];
+        let binds = vec![bound("/opt/work", "/opt/work", false)];
+        assert_eq!(check_mask_aliases(&mi, &masks, &binds).unwrap(), None);
     }
 }

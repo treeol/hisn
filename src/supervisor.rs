@@ -3335,11 +3335,15 @@ pub struct Prepared {
     /// before the session dir is created; the checked device list
     /// is passed to the mount planner.
     pub gpu: Option<crate::gpu::GpuRequest>,
+    /// Single-resolved `(path, source)` when `--profile` was used, so the
+    /// trust check in `run_supervisor_inner` validates the exact loaded file.
+    pub profile_origin: Option<(PathBuf, profile::ProfileSource)>,
 }
 
 pub fn prepare(args: &RunArgs, uid: u32) -> Result<Prepared> {
     let roots = session::runtime_roots(std::env::var("XDG_RUNTIME_DIR").ok().as_deref(), uid);
     let cwd_base = std::env::current_dir().context("current dir")?;
+    let mut profile_origin = None;
     let (pol, base, profile_doc) = match (&args.policy, &args.profile) {
         (Some(f), None) => {
             let p = Policy::load(f).with_context(|| f.display().to_string())?;
@@ -3362,7 +3366,7 @@ pub fn prepare(args: &RunArgs, uid: u32) -> Result<Prepared> {
             // cannot satisfy risk_ack (E_PROFILE_UNTRUSTED). The session cwd
             // is not known yet (it is resolved from the inner policy), so the
             // check runs after resolution, in `run`. Here we just load it.
-            let _ = source; // trust check deferred to run()
+            profile_origin = Some((path, source));
             let pol = prof.policy.clone();
             (pol, b, Some(prof))
         }
@@ -3488,6 +3492,7 @@ pub fn prepare(args: &RunArgs, uid: u32) -> Result<Prepared> {
         rootfs_display,
         limits,
         gpu,
+        profile_origin,
     })
 }
 
@@ -3537,6 +3542,9 @@ fn mountinfo_check(policy: &ResolvedPolicy, roots: &[PathBuf]) -> Result<()> {
     // the R1b alias check is about host paths, so it checks `src`.
     trees.extend(policy.ro_binds.iter().map(|b| (b.src.clone(), true)));
     trees.extend(policy.rw.iter().map(|p| (p.clone(), false)));
+    if let crate::policy::Home::Path(ref p) = policy.home {
+        trees.push((p.clone(), false));
+    }
     for d in mounts::TOOLCHAIN_DIRS.iter().chain(&[mounts::NIX_DIR]) {
         if Path::new(d).is_dir() {
             trees.push((PathBuf::from(d), true));
@@ -3551,7 +3559,72 @@ fn mountinfo_check(policy: &ResolvedPolicy, roots: &[PathBuf]) -> Result<()> {
             ),
         }
     }
+    mask_alias_check(&mi, policy)?;
     Ok(())
+}
+
+fn mask_alias_check(mi: &str, policy: &ResolvedPolicy) -> Result<()> {
+    if policy.mask.is_empty() {
+        return Ok(());
+    }
+    let masks: Vec<(PathBuf, alias::MaskKind)> = policy
+        .mask
+        .iter()
+        .map(|m| {
+            let k = if fs::symlink_metadata(m).is_ok_and(|md| md.is_dir()) {
+                alias::MaskKind::Dir
+            } else {
+                alias::MaskKind::File
+            };
+            (m.clone(), k)
+        })
+        .collect();
+    if let Some(a) = alias::check_mask_aliases(mi, &masks, &pre_mask_binds(policy))
+        .map_err(|e| anyhow!("R1b: {e}"))?
+    {
+        bail!("R1b: policy mask is exposed via an unmasked mount alias: {a:?}");
+    }
+    Ok(())
+}
+
+fn pre_mask_binds(policy: &ResolvedPolicy) -> Vec<alias::BoundTree> {
+    let mut b = vec![alias::BoundTree {
+        src: policy.cwd.clone(),
+        dst: policy.cwd.clone(),
+        recursive: true,
+    }];
+    for r in &policy.ro_binds {
+        b.push(alias::BoundTree {
+            src: r.src.clone(),
+            dst: r.dst.clone(),
+            recursive: true,
+        });
+    }
+    for p in &policy.rw {
+        b.push(alias::BoundTree {
+            src: p.clone(),
+            dst: p.clone(),
+            recursive: false,
+        });
+    }
+    if let crate::policy::Home::Path(ref p) = policy.home {
+        b.push(alias::BoundTree {
+            src: p.clone(),
+            dst: PathBuf::from(mounts::SANDBOX_HOME),
+            recursive: false,
+        });
+    }
+    for d in mounts::TOOLCHAIN_DIRS.iter().chain(&[mounts::NIX_DIR]) {
+        if Path::new(d).is_dir() {
+            let p = PathBuf::from(d);
+            b.push(alias::BoundTree {
+                src: p.clone(),
+                dst: p,
+                recursive: true,
+            });
+        }
+    }
+    b
 }
 
 fn static_rules(plan: &[mounts::MountOp], policy: &ResolvedPolicy, roots: &[PathBuf]) -> Rules {
@@ -4707,16 +4780,12 @@ fn run_supervisor_inner(
         bail!("empty --grant");
     }
 
-    // Profile trust check: a profile loaded from a file path (--profile
-    // /path/to/profile.toml) that lies under the session cwd, a rw grant,
-    // mounts.rw, or a persistent home cannot satisfy risk_ack
-    // (E_PROFILE_UNTRUSTED) — the sandbox can write it and self-ack its own
-    // risk. Built-in and $HISN_PROFILES profiles are trusted (they are not
-    // under the session's writable set).
-    if let Some(ref spec) = args.profile
-        && spec.contains('/')
-    {
-        let (path, _source) = profile::resolve_profile_path(spec)?;
+    // Profile trust check: a profile loaded from a file path (`--profile
+    // /path/to/profile.toml`) or `$HISN_PROFILES` that lies under the session
+    // cwd, a rw grant, `mounts.rw`, or a persistent home cannot satisfy
+    // `risk_ack` (`E_PROFILE_UNTRUSTED`) — the sandbox can write it and
+    // self-ack its own risk. Built-in profiles next to the binary are exempt.
+    if let Some((ref path, source)) = prep.profile_origin {
         let mut rw_paths: Vec<PathBuf> = prep
             .grants
             .iter()
@@ -4730,7 +4799,7 @@ fn run_supervisor_inner(
             rw_paths.push(p.clone());
         }
         let rw_refs: Vec<&Path> = rw_paths.iter().map(|p| p.as_path()).collect();
-        profile::check_profile_trust(&path, profile::ProfileSource::Path, &policy.cwd, &rw_refs)
+        profile::check_profile_trust(path, source, &policy.cwd, &rw_refs)
             .map_err(anyhow::Error::msg)?;
     }
 
@@ -4770,6 +4839,24 @@ fn run_supervisor_inner(
     };
 
     let facts = HostFacts::probe(&policy, uid, gid, &username);
+    let absent_masks = mounts::absent_writable_masks(&policy, &facts);
+    if !absent_masks.is_empty() {
+        let joined: Vec<String> = absent_masks
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        if policy.strict_masks {
+            bail!(
+                "E_MASK_ABSENT: masked path(s) under writable trees do not exist on host: {}",
+                joined.join(", ")
+            );
+        } else if !args.quiet_risk {
+            eprintln!(
+                "hisn: warning: masked path(s) absent under writable trees (cannot be bind-masked without mutating host; sandbox may create them): {}",
+                joined.join(", ")
+            );
+        }
+    }
     // Only rw initial grants need a pre-created directory (Landlock anchors a
     // write rule on an existing inode). ro grants are created by the helper and
     // removed again on revoke, so a revoked ro path is ENOENT again.
@@ -8253,6 +8340,7 @@ mod tests {
             ro_binds: vec![],
             rw: vec![],
             mask: vec![],
+            strict_masks: false,
             grantable_rw: vec!["/data/shared".into()],
             env_pass: vec![],
             env_set: Default::default(),

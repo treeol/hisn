@@ -362,7 +362,7 @@ directions**:
 
 - The supervisor records its own version in `session.json` as the optional
   `hisn_version` field (e.g. `"0.5.0-dev"`) and its protocol revision as
-  `protocol_revision` (this build: `4`; the version commands declare is still `3`, see below), both written at session creation.
+  `protocol_revision` (this build: `5`; the version existing commands declare is still `3`, see below), both written at session creation.
   A pre-0.5.0 `session.json` has neither field (or a `null`).
 - `hisn_version` is **information only and is never compared** — not by the
   CLI, not by the supervisor. The gate is the integer revision: that is what
@@ -375,7 +375,8 @@ directions**:
   still-running 0.4.3 supervisor behaves exactly as 0.4.3 for the old ops,
   and for a new op (`note`) it refuses locally rather than sending an op the
   old supervisor would close.
-- The supervisor speaks protocol revision `4` (0.6.4). A request that declares a
+- The supervisor speaks protocol revision `5` (0.6.4 introduced `4`;
+  incarnation-guarded `kill`/`stop` introduced `5`). A request that declares a
   revision **newer** than the supervisor's is answered
   `{"ok":false,"error":"E_VERSION", …}` naming the supported revision,
   before any effect and before the connection counts as a client. Requests
@@ -399,6 +400,16 @@ accepts clients declaring 3 and 4 and still answers `E_VERSION` to a client
 declaring more than 4. A 0.6.4 CLI that finds a session with revision below 4
 refuses the four new commands locally (exit 125, `hisn-error/v1` code
 `E_UNSUPPORTED`) and sends nothing.
+
+### Revision 5: incarnation-guarded `kill` / `stop`
+
+`PROTOCOL_REVISION` is now `5` (`INCARNATION_REVISION = 5`), written to
+`session.json` (`protocol_revision`) alongside `incarnation`. Existing commands
+still declare `client.protocol_version = 3` (byte-identical to v0.6.3);
+detached-exec commands declare `4`; only `kill` / `stop` with `--incarnation`
+declare `5`. A supervisor below revision `5` is rejected before signalling
+(`E_VERSION`), and a revision-5 supervisor rejects mismatched incarnations with
+`E_INCARNATION_MISMATCH`.
 
 ## `ls --json` (the on-disk schema)
 

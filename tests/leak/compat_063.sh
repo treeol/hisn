@@ -191,7 +191,7 @@ fi
 NS=compat-new
 if start "$NEW" "$NS"; then
   REV=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("protocol_revision"))' "$RT/hisn/$NS/session.json")
-  [ "$REV" = 4 ] && pass "B3 new supervisor records protocol revision 4" || fail "B3 new supervisor records protocol revision 4" "got [$REV]"
+  [ "$REV" = 5 ] && pass "B3 new supervisor records protocol revision 5" || fail "B3 new supervisor records protocol revision 5" "got [$REV]"
   OUT=$(h "$OLD" exec --no-tty --session "$NS" -- echo compat-hi 2>&1)
   [ "$OUT" = compat-hi ] && pass "B3 v0.6.3 CLI exec against the new supervisor" || fail "B3 v0.6.3 CLI exec against the new supervisor" "[$OUT]"
   RC=0

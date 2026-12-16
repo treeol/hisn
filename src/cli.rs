@@ -1031,13 +1031,19 @@ mod tests {
         // ...but once closed it is rejected, as is a never-open descriptor.
         // SAFETY: `write_fd` is an open descriptor owned by this test.
         unsafe { libc::close(write_fd) };
-        let e = r.check_command().unwrap_err();
-        assert!(
-            e.contains(&format!(
-                "invalid --ready-fd {write_fd}: not an open file descriptor"
-            )),
-            "{e}"
-        );
+        // In multi-threaded `cargo test`, another thread may recycle the
+        // just-closed fd; only assert rejection if it is still closed. The
+        // never-open case below covers the rejection path deterministically.
+        // SAFETY: fcntl F_GETFD queries the file descriptor table without side effects.
+        if unsafe { libc::fcntl(write_fd, libc::F_GETFD) < 0 } {
+            let e = r.check_command().unwrap_err();
+            assert!(
+                e.contains(&format!(
+                    "invalid --ready-fd {write_fd}: not an open file descriptor"
+                )),
+                "{e}"
+            );
+        }
         let mut r = run(&["hisn", "run", "--", "ls"]);
         r.ready_fd = Some(1_000_000);
         assert!(r.check_command().unwrap_err().contains("not an open"));

@@ -281,9 +281,9 @@ In short:
 
 ## Status
 
-The current release is [hisn 0.7.2](docs/releases/v0.7.2.md). Release notes,
+The current release is [hisn 0.7.3](docs/releases/v0.7.3.md). Release notes,
 including compatibility and known limitations, are in
-[docs/releases/v0.7.2.md](docs/releases/v0.7.2.md); earlier releases are in
+[docs/releases/v0.7.3.md](docs/releases/v0.7.3.md); earlier releases are in
 the [CHANGELOG](CHANGELOG.md).
 
 Key capabilities added in 0.7.x:

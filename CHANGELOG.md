@@ -7,6 +7,51 @@ All notable changes to hisn are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-16
+
+Starvation-free turnstile `revoke --hard` gate (resolving D22), `--ready-fd`
+immediate EOF close, bounded 5s `systemctl` cleanup with configurable
+`--limits-start-timeout`, deterministic `execlog` test pump waits, and
+opt-in active `.git` tamper protection.
+
+### Added
+- **Opt-in active `.git` tamper protection:** `--protect-git[=hooks|all]` on
+  the CLI and `mounts.protect_git = "none" | "hooks" | "all"` in
+  policies/profiles actively block in-sandbox changes to `.git` inside cwd:
+  `"hooks"` masks `.git/hooks` with an empty `0555` tmpfs; `"all"` (default
+  for bare `--protect-git`) additionally binds `.git/config` read-only.
+  Symlinks inside `.git` are rejected fail-closed (`GitSymlinkForbidden`),
+  and unmasked mount alias checks (`R1b`) cover `.git` targets.
+  Updated `schemas/hisn-policy.v1.json`.
+- **Configurable limits start timeout:** `--limits-start-timeout <SECS>`
+  (`1..=600`, default `30`) bounds the `systemd-run` launcher handshake
+  timeout for limits-scoped starts.
+- **Open-descriptor validation for `--ready-fd`:** `hisn run` verifies that
+  `--ready-fd` specifies an open file descriptor (`fd >= 3`) before starting.
+
+### Fixed
+- **`--ready-fd` immediate close on ready:** hisn writes `"ready\n"` and
+  immediately closes the file descriptor across foreground, detached, and
+  `systemd-run` limited sessions, resolving the 0.7.0/0.7.1 limitation where
+  callers reading to EOF blocked for the session lifetime.
+- **Starvation-free `SpawnGate` turnstile (D22):** paired mutex and read-write
+  lock ensures `hisn revoke --hard` promptly acquires the write gate without
+  being starved by a continuous stream of exec or service spawns.
+- **Bounded `systemctl` execution and cleanup:** all `systemctl --user` calls
+  in `limits.rs` now run bounded by a 5s timeout via `run_command_timeout`
+  with concurrent stdout/stderr draining, killing and reaping child processes
+  on timeout to prevent hung user managers from blocking cleanup.
+- **Deterministic `execlog` pump test waits:** increased pump wait headroom
+  in `src/execlog.rs` unit tests from 2s to 10s, eliminating transient
+  timing flakes on 2-vCPU CI runners.
+
+### Documentation
+- Updated `README.md` (`protocol_revision = 5`, 16 control socket operations,
+  0.7.x capabilities), `docs/ROADMAP.md` (`0.6.0`–`0.7.3`),
+  `docs/OPEN-POINTS.md` (D22 resolution), `docs/POLICY-SPEC.md`
+  (`mounts.protect_git`), `docs/EXTERNAL-CALLERS.md`, and
+  `docs/WAKIL-INTEGRATION.md`.
+
 ## [0.7.2] - 2026-12-13
 
 Session lifecycle, trust hardening, in-sandbox `XDG_RUNTIME_DIR`, and
@@ -1173,7 +1218,8 @@ First release.
 - `hisn exec` verifies fail-closed, before running anything, that the root it
   entered is the sandbox root (DESIGN D25).
 
-[Unreleased]: https://github.com/treeol/hisn/compare/v0.7.2...HEAD
+[Unreleased]: https://github.com/treeol/hisn/compare/v0.7.3...HEAD
+[0.7.3]: https://github.com/treeol/hisn/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/treeol/hisn/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/treeol/hisn/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/treeol/hisn/compare/v0.6.7...v0.7.0

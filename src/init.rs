@@ -806,6 +806,7 @@ mod tests {
                     rootfs: None,
                     nameservers: None,
                     idle_timeout_s: None,
+                    protect_git: crate::policy::ProtectGit::None,
                 };
                 let ok = set_rlimits(&p).is_ok() && {
                     let mut l: libc::rlimit = std::mem::zeroed();

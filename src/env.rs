@@ -235,6 +235,7 @@ mod tests {
             rootfs: None,
             nameservers: None,
             idle_timeout_s: None,
+            protect_git: crate::policy::ProtectGit::None,
         }
     }
 

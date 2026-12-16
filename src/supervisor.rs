@@ -3543,6 +3543,7 @@ pub fn prepare(args: &RunArgs, uid: u32) -> Result<Prepared> {
             // error, never a silent fall-back to the host toolchain.
             None => rootfs.as_ref().map(profile::rootfs_spec).transpose()?,
         },
+        protect_git: args.protect_git,
     };
     // The profile-contributed overrides (home/rootfs/nameservers) use
     // `Profile::overrides()` on the document and are then overridden by
@@ -3641,15 +3642,15 @@ fn mountinfo_check(policy: &ResolvedPolicy, roots: &[PathBuf]) -> Result<()> {
             ),
         }
     }
-    mask_alias_check(&mi, policy)?;
+    check_policy_mask_aliases(&mi, policy)?;
     Ok(())
 }
 
-fn mask_alias_check(mi: &str, policy: &ResolvedPolicy) -> Result<()> {
-    if policy.mask.is_empty() {
+fn check_policy_mask_aliases(mi: &str, policy: &ResolvedPolicy) -> Result<()> {
+    if policy.mask.is_empty() && policy.protect_git == crate::policy::ProtectGit::None {
         return Ok(());
     }
-    let masks: Vec<(PathBuf, alias::MaskKind)> = policy
+    let mut masks: Vec<(PathBuf, alias::MaskKind)> = policy
         .mask
         .iter()
         .map(|m| {
@@ -3661,6 +3662,21 @@ fn mask_alias_check(mi: &str, policy: &ResolvedPolicy) -> Result<()> {
             (m.clone(), k)
         })
         .collect();
+    if policy.protect_git != crate::policy::ProtectGit::None {
+        let dot_git = policy.cwd.join(".git");
+        if fs::symlink_metadata(&dot_git).is_ok_and(|md| md.is_dir()) {
+            let hooks = dot_git.join("hooks");
+            if fs::symlink_metadata(&hooks).is_ok_and(|md| md.is_dir()) {
+                masks.push((hooks, alias::MaskKind::Dir));
+            }
+            if policy.protect_git == crate::policy::ProtectGit::All {
+                let config = dot_git.join("config");
+                if fs::symlink_metadata(&config).is_ok_and(|md| md.is_file()) {
+                    masks.push((config, alias::MaskKind::File));
+                }
+            }
+        }
+    }
     if let Some(a) = alias::check_mask_aliases(mi, &masks, &pre_mask_binds(policy))
         .map_err(|e| anyhow!("R1b: {e}"))?
     {
@@ -3959,6 +3975,7 @@ fn run_limits_scoped(
         git_sign: args.git_sign,
         git_user_name: args.git_user_name.clone(),
         git_user_email: args.git_user_email.clone(),
+        protect_git: args.protect_git,
         quiet_risk: args.quiet_risk,
         home_persist: args.home_persist.clone(),
         rootfs_path: args.rootfs_path.clone(),
@@ -8625,6 +8642,7 @@ mod tests {
             rootfs: None,
             nameservers: None,
             idle_timeout_s: None,
+            protect_git: crate::policy::ProtectGit::None,
         }
     }
 
@@ -8684,6 +8702,7 @@ mod tests {
             limits_start_timeout: 30,
             gpu: false,
             gpu_nodes: vec![],
+            protect_git: None,
         };
         // Profile with [limits]: merged into Prepared::limits
         // (application is the launcher's job, Block 2).
@@ -8760,6 +8779,7 @@ mod tests {
             limits_start_timeout: 30,
             gpu: false,
             gpu_nodes: vec![],
+            protect_git: None,
         };
         let p = prepare(&args, 1000).unwrap();
         assert_eq!(p.policy.cwd, cwd);
@@ -8769,6 +8789,17 @@ mod tests {
             vec![("/x".to_owned(), Mode::Rw), ("/y".to_owned(), Mode::Ro)]
         );
         assert!(p.roots.iter().any(|r| r.ends_with("hisn-1000")));
+    }
+
+    #[test]
+    fn prepare_protect_git_populates_resolved_policy() {
+        let d = tempfile::tempdir().unwrap();
+        let cwd = fs::canonicalize(d.path()).unwrap();
+        let mut args = test_policy_args(PathBuf::new(), cwd, vec![]);
+        args.policy = None;
+        args.protect_git = Some(crate::policy::ProtectGit::All);
+        let p = prepare(&args, 1000).unwrap();
+        assert_eq!(p.policy.protect_git, crate::policy::ProtectGit::All);
     }
 
     fn test_policy_args(policy: PathBuf, cwd: PathBuf, grants: Vec<String>) -> RunArgs {
@@ -8803,6 +8834,7 @@ mod tests {
             limits_start_timeout: 30,
             gpu: false,
             gpu_nodes: vec![],
+            protect_git: None,
         }
     }
 

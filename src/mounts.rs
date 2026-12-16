@@ -48,6 +48,13 @@ impl EntryKind {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GitProtectFacts {
+    pub dot_git: Option<EntryKind>,
+    pub hooks: Option<EntryKind>,
+    pub config: Option<EntryKind>,
+}
+
 /// Everything the planner needs to know about the host, snapshotted once.
 #[derive(Debug, Clone, Default)]
 pub struct HostFacts {
@@ -65,6 +72,7 @@ pub struct HostFacts {
     /// Session resolver config, built only for `network = "host"`. `Err` when
     /// no usable resolver exists (the launch fails; see `build_resolv_conf`).
     pub resolv_conf: Option<Result<String, String>>,
+    pub git_facts: Option<GitProtectFacts>,
 }
 
 /// Systemd-resolved's real upstream list (the host `/etc/resolv.conf` is only a
@@ -325,6 +333,18 @@ impl HostFacts {
                     policy.nameservers.as_deref(),
                 ))
             };
+        let git_facts = if policy.protect_git != crate::policy::ProtectGit::None {
+            let dot_git_path = policy.cwd.join(".git");
+            let hooks_path = dot_git_path.join("hooks");
+            let config_path = dot_git_path.join("config");
+            Some(GitProtectFacts {
+                dot_git: EntryKind::of(&dot_git_path),
+                hooks: EntryKind::of(&hooks_path),
+                config: EntryKind::of(&config_path),
+            })
+        } else {
+            None
+        };
         Self {
             toolchain,
             etc,
@@ -340,6 +360,7 @@ impl HostFacts {
             gid,
             username: username.to_owned(),
             resolv_conf,
+            git_facts,
         }
     }
 }
@@ -419,6 +440,10 @@ pub enum PlanError {
     /// supervisor checks first, but a bad name never binds.
     #[error("gpu device {name}: only kfd and dri/renderD<digits> may be bound")]
     GpuDevice { name: String },
+    #[error(
+        "git protection: {path} is a symlink (symlinks in .git are forbidden under protect_git)"
+    )]
+    GitSymlinkForbidden { path: PathBuf },
 }
 
 /// True if a top-level `/etc` entry name is masked by default (brief:
@@ -793,6 +818,40 @@ pub fn plan_with_sysfs(
         }
     }
 
+    // 5b. Git protection: hide `.git/hooks`, and (for `All`) bind
+    //     `.git/config` read-only. Symlinks anywhere in these paths are
+    //     forbidden — masking or binding through one could escape the cwd.
+    if policy.protect_git != crate::policy::ProtectGit::None
+        && let Some(ref gf) = facts.git_facts
+    {
+        if matches!(gf.dot_git, Some(EntryKind::Symlink(_))) {
+            return Err(PlanError::GitSymlinkForbidden {
+                path: policy.cwd.join(".git"),
+            });
+        }
+        if matches!(gf.hooks, Some(EntryKind::Symlink(_))) {
+            return Err(PlanError::GitSymlinkForbidden {
+                path: policy.cwd.join(".git/hooks"),
+            });
+        }
+        if matches!(gf.config, Some(EntryKind::Symlink(_))) {
+            return Err(PlanError::GitSymlinkForbidden {
+                path: policy.cwd.join(".git/config"),
+            });
+        }
+        if matches!(gf.dot_git, Some(EntryKind::Dir)) {
+            if matches!(gf.hooks, Some(EntryKind::Dir)) {
+                ops.push(op(policy.cwd.join(".git/hooks"), None, MountKind::MaskDir));
+            }
+            if policy.protect_git == crate::policy::ProtectGit::All
+                && matches!(gf.config, Some(EntryKind::File))
+            {
+                let cfg = policy.cwd.join(".git/config");
+                ops.push(bind(&cfg, false, false));
+            }
+        }
+    }
+
     // Block 3 (verdict b): read-only GPU sysfs binds. Defence in
     // depth: the planner has an explicit allowlist with the same
     // grammar as the device names, so a crafted `SysfsBind` is a
@@ -1056,6 +1115,23 @@ pub fn absent_writable_masks(policy: &ResolvedPolicy, facts: &HostFacts) -> Vec<
             absent.push(m.clone());
         }
     }
+    if policy.protect_git != crate::policy::ProtectGit::None
+        && let Some(ref gf) = facts.git_facts
+    {
+        match gf.dot_git {
+            Some(EntryKind::Dir) => {
+                if gf.hooks.is_none() {
+                    absent.push(policy.cwd.join(".git/hooks"));
+                }
+                if policy.protect_git == crate::policy::ProtectGit::All && gf.config.is_none() {
+                    absent.push(policy.cwd.join(".git/config"));
+                }
+            }
+            _ => {
+                absent.push(policy.cwd.join(".git"));
+            }
+        }
+    }
     absent
 }
 
@@ -1089,6 +1165,7 @@ mod tests {
             rootfs: None,
             nameservers: None,
             idle_timeout_s: None,
+            protect_git: crate::policy::ProtectGit::None,
         }
     }
 
@@ -2090,5 +2167,139 @@ mod tests {
                 readonly: false,
             }
         );
+    }
+
+    #[test]
+    fn plan_protect_git_hooks_masks_hooks() {
+        let mut p = pol("/work/p");
+        p.protect_git = crate::policy::ProtectGit::Hooks;
+        let mut f = facts();
+        f.git_facts = Some(GitProtectFacts {
+            dot_git: Some(EntryKind::Dir),
+            hooks: Some(EntryKind::Dir),
+            config: Some(EntryKind::File),
+        });
+        let ops = plan(&p, &f, &[], &[]).unwrap();
+        let hooks = find(&ops, "/work/p/.git/hooks").expect("hooks mask");
+        assert_eq!(hooks.kind, MountKind::MaskDir);
+        assert!(hooks.source.is_none());
+        // `hooks` mode does not bind config read-only.
+        assert!(find(&ops, "/work/p/.git/config").is_none());
+    }
+
+    #[test]
+    fn plan_protect_git_all_masks_hooks_and_binds_config_ro() {
+        let mut p = pol("/work/p");
+        p.protect_git = crate::policy::ProtectGit::All;
+        let mut f = facts();
+        f.git_facts = Some(GitProtectFacts {
+            dot_git: Some(EntryKind::Dir),
+            hooks: Some(EntryKind::Dir),
+            config: Some(EntryKind::File),
+        });
+        let ops = plan(&p, &f, &[], &[]).unwrap();
+        assert_eq!(
+            find(&ops, "/work/p/.git/hooks").expect("hooks mask").kind,
+            MountKind::MaskDir
+        );
+        let cfg = find(&ops, "/work/p/.git/config").expect("config bind");
+        assert_eq!(cfg.kind, MountKind::BindRo { recursive: false });
+        assert_eq!(
+            cfg.source.as_deref(),
+            Some(Path::new("/work/p/.git/config"))
+        );
+    }
+
+    #[test]
+    fn plan_protect_git_rejects_symlinks() {
+        let mut p = pol("/work/p");
+        p.protect_git = crate::policy::ProtectGit::All;
+        for (gf, want) in [
+            (
+                GitProtectFacts {
+                    dot_git: Some(EntryKind::Symlink("elsewhere".into())),
+                    hooks: Some(EntryKind::Dir),
+                    config: Some(EntryKind::File),
+                },
+                "/work/p/.git",
+            ),
+            (
+                GitProtectFacts {
+                    dot_git: Some(EntryKind::Dir),
+                    hooks: Some(EntryKind::Symlink("elsewhere".into())),
+                    config: Some(EntryKind::File),
+                },
+                "/work/p/.git/hooks",
+            ),
+            (
+                GitProtectFacts {
+                    dot_git: Some(EntryKind::Dir),
+                    hooks: Some(EntryKind::Dir),
+                    config: Some(EntryKind::Symlink("elsewhere".into())),
+                },
+                "/work/p/.git/config",
+            ),
+        ] {
+            let mut f = facts();
+            f.git_facts = Some(gf);
+            assert_eq!(
+                plan(&p, &f, &[], &[]).unwrap_err(),
+                PlanError::GitSymlinkForbidden { path: want.into() },
+                "{want}"
+            );
+        }
+        // Without protection, symlinks are not our concern here.
+        let p = pol("/work/p");
+        let mut f = facts();
+        f.git_facts = Some(GitProtectFacts {
+            dot_git: Some(EntryKind::Symlink("elsewhere".into())),
+            hooks: None,
+            config: None,
+        });
+        assert!(plan(&p, &f, &[], &[]).is_ok());
+    }
+
+    #[test]
+    fn absent_writable_masks_includes_missing_git_targets() {
+        let mut p = pol("/work/p");
+        p.protect_git = crate::policy::ProtectGit::All;
+        let mut f = facts();
+        // `.git` is a directory but hooks/config are absent.
+        f.git_facts = Some(GitProtectFacts {
+            dot_git: Some(EntryKind::Dir),
+            hooks: None,
+            config: None,
+        });
+        assert_eq!(
+            absent_writable_masks(&p, &f),
+            vec![
+                PathBuf::from("/work/p/.git/hooks"),
+                PathBuf::from("/work/p/.git/config"),
+            ]
+        );
+        // `hooks` mode reports only the missing hooks target.
+        p.protect_git = crate::policy::ProtectGit::Hooks;
+        assert_eq!(
+            absent_writable_masks(&p, &f),
+            vec![PathBuf::from("/work/p/.git/hooks")]
+        );
+        // No `.git` at all: the whole `.git` target is reported.
+        p.protect_git = crate::policy::ProtectGit::All;
+        f.git_facts = Some(GitProtectFacts::default());
+        assert_eq!(
+            absent_writable_masks(&p, &f),
+            vec![PathBuf::from("/work/p/.git")]
+        );
+        // Everything present: nothing reported.
+        f.git_facts = Some(GitProtectFacts {
+            dot_git: Some(EntryKind::Dir),
+            hooks: Some(EntryKind::Dir),
+            config: Some(EntryKind::File),
+        });
+        assert!(absent_writable_masks(&p, &f).is_empty());
+        // No protection: nothing reported even when facts are absent.
+        p.protect_git = crate::policy::ProtectGit::None;
+        f.git_facts = None;
+        assert!(absent_writable_masks(&p, &f).is_empty());
     }
 }

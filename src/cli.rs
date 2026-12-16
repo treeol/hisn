@@ -199,6 +199,15 @@ pub struct RunArgs {
     /// Explicit Git `user.email` injected via `GIT_CONFIG_*`.
     #[arg(long = "git-user-email", value_name = "EMAIL")]
     pub git_user_email: Option<String>,
+    /// Active .git tamper protection inside cwd (hooks: mask .git/hooks; all: mask .git/hooks + ro-bind .git/config).
+    #[arg(
+        long,
+        value_name = "MODE",
+        num_args = 0..=1,
+        default_missing_value = "all",
+        require_equals = true
+    )]
+    pub protect_git: Option<crate::policy::ProtectGit>,
     /// Suppress risk label output on start.
     #[arg(long)]
     pub quiet_risk: bool,
@@ -894,6 +903,31 @@ mod tests {
             "a command (or --detach) is required"
         );
         assert!(Cli::try_parse_from(["hisn", "run", "--network", "bridge", "--", "ls"]).is_err());
+    }
+
+    #[test]
+    fn protect_git_cli_flag_parses() {
+        use crate::policy::ProtectGit;
+        let run = |argv: &[&str]| match Cli::try_parse_from(argv).unwrap().command {
+            Command::Run(r) => r,
+            _ => panic!("not run"),
+        };
+
+        let r = run(&["hisn", "run", "--protect-git", "--", "git", "status"]);
+        assert_eq!(r.protect_git, Some(ProtectGit::All));
+        assert_eq!(r.command, ["git", "status"]);
+
+        let r = run(&["hisn", "run", "--protect-git=hooks", "--", "true"]);
+        assert_eq!(r.protect_git, Some(ProtectGit::Hooks));
+
+        let r = run(&["hisn", "run", "--protect-git=all", "--", "true"]);
+        assert_eq!(r.protect_git, Some(ProtectGit::All));
+
+        let r = run(&["hisn", "run", "--protect-git=none", "--", "true"]);
+        assert_eq!(r.protect_git, Some(ProtectGit::None));
+
+        let r = run(&["hisn", "run", "--", "true"]);
+        assert_eq!(r.protect_git, None);
     }
 
     #[test]

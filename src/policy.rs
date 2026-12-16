@@ -83,6 +83,24 @@ impl Default for Session {
     }
 }
 
+/// Active .git protection mode for the sandbox cwd.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema, clap::ValueEnum,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum ProtectGit {
+    #[default]
+    None,
+    Hooks,
+    All,
+}
+
+impl ProtectGit {
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct Mounts {
@@ -100,6 +118,8 @@ pub struct Mounts {
     /// warning because bind-mounting onto a non-existent path would mutate the
     /// host workspace.
     pub strict_masks: bool,
+    #[serde(default, skip_serializing_if = "ProtectGit::is_none")]
+    pub protect_git: ProtectGit,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -273,6 +293,8 @@ pub struct ResolvedPolicy {
     /// 0.4.0: `[session] idle_timeout` parsed to seconds. `None` = never.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "ProtectGit::is_none")]
+    pub protect_git: ProtectGit,
 }
 
 /// CLI flags that take precedence over the policy file.
@@ -286,6 +308,7 @@ pub struct Overrides {
     pub rootfs_path: Option<String>,
     /// `[net] nameservers` from the profile (0.3.3).
     pub nameservers: Option<Vec<String>>,
+    pub protect_git: Option<ProtectGit>,
 }
 
 pub fn is_valid_env_name(s: &str) -> bool {
@@ -658,6 +681,7 @@ impl Policy {
             rw,
             mask,
             strict_masks: self.mounts.strict_masks,
+            protect_git: overrides.protect_git.unwrap_or(self.mounts.protect_git),
             grantable_rw,
             env_pass: self.env.pass.clone(),
             env_set: self.env.set.clone(),
@@ -978,6 +1002,55 @@ tmp_size = 512
     }
 
     #[test]
+    fn protect_git_parses_resolves_and_serializes() {
+        for (raw, expected) in [
+            ("hooks", ProtectGit::Hooks),
+            ("all", ProtectGit::All),
+            ("none", ProtectGit::None),
+        ] {
+            let p = Policy::parse(&format!(
+                "version = \"hisn-policy/v1\"\n[mounts]\nprotect_git = {raw:?}\n"
+            ))
+            .unwrap();
+            assert_eq!(p.mounts.protect_git, expected, "{raw}");
+            let d = tempfile::tempdir().unwrap();
+            let r = p.resolve(d.path(), &Overrides::default(), &[]).unwrap();
+            assert_eq!(r.protect_git, expected, "{raw}");
+        }
+        // Default is None and omitted from JSON serialization.
+        let p = Policy::parse("version = \"hisn-policy/v1\"").unwrap();
+        assert_eq!(p.mounts.protect_git, ProtectGit::None);
+        assert!(p.mounts.protect_git.is_none());
+        let d = tempfile::tempdir().unwrap();
+        let r = p.resolve(d.path(), &Overrides::default(), &[]).unwrap();
+        assert_eq!(r.protect_git, ProtectGit::None);
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(!json.contains("protect_git"), "{json}");
+        let mounts_json = serde_json::to_string(&p.mounts).unwrap();
+        assert!(!mounts_json.contains("protect_git"), "{mounts_json}");
+        // Override wins over the policy value.
+        let p = Policy::parse("version = \"hisn-policy/v1\"\n[mounts]\nprotect_git = \"hooks\"\n")
+            .unwrap();
+        let ov = Overrides {
+            protect_git: Some(ProtectGit::All),
+            ..Default::default()
+        };
+        let r = p.resolve(d.path(), &ov, &[]).unwrap();
+        assert_eq!(r.protect_git, ProtectGit::All);
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(json.contains("\"protect_git\":\"all\""), "{json}");
+        // Override can also clear protection back to none.
+        let ov = Overrides {
+            protect_git: Some(ProtectGit::None),
+            ..Default::default()
+        };
+        let r = p.resolve(d.path(), &ov, &[]).unwrap();
+        assert_eq!(r.protect_git, ProtectGit::None);
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(!json.contains("protect_git"), "{json}");
+    }
+
+    #[test]
     fn brief_example_parses() {
         let p = Policy::parse(
             r#"
@@ -1265,6 +1338,7 @@ scoped = ["bogus"]
             home_persist: None,
             rootfs_path: None,
             nameservers: None,
+            protect_git: None,
         };
         let r = pol.resolve(d.path(), &o, &[]).unwrap();
         assert_eq!(r.cwd, fs::canonicalize(&toolchain).unwrap());

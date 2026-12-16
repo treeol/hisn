@@ -30,7 +30,8 @@
         "grantable_rw": [],
         "mask": [],
         "ro": [],
-        "rw": []
+        "rw": [],
+        "strict_masks": false
       }
     },
     "seccomp": {
@@ -48,8 +49,7 @@
         "network": "none",
         "shm": false,
         "shm_size": 64,
-        "tmp_size": 1024,
-        "idle_timeout": null
+        "tmp_size": 1024
       }
     },
     "version": {
@@ -152,6 +152,9 @@
             "type": "string"
           }
         },
+        "protect_git": {
+          "$ref": "#/$defs/ProtectGit"
+        },
         "ro": {
           "description": "Extra read-only binds (absolute paths, recursive).",
           "type": "array",
@@ -167,6 +170,11 @@
           "items": {
             "type": "string"
           }
+        },
+        "strict_masks": {
+          "description": "Fail closed (`E_MASK_ABSENT`) if any `mounts.mask` path under a writable\ntree (`cwd`, `mounts.rw`, or persistent `home`) does not exist on the host\nat session start. When false (default), absent masks are skipped with a\nwarning because bind-mounting onto a non-existent path would mutate the\nhost workspace.",
+          "type": "boolean",
+          "default": false
         }
       },
       "additionalProperties": false
@@ -175,7 +183,17 @@
       "type": "string",
       "enum": [
         "none",
-        "host"
+        "host",
+        "open"
+      ]
+    },
+    "ProtectGit": {
+      "description": "Active .git protection mode for the sandbox cwd.",
+      "type": "string",
+      "enum": [
+        "none",
+        "hooks",
+        "all"
       ]
     },
     "SeccompPolicy": {
@@ -210,6 +228,13 @@
           "type": "string",
           "default": "hisn"
         },
+        "idle_timeout": {
+          "description": "0.4.0: idle timeout after which a session with zero clients and no\nrunning exec stops itself. A duration string like \"30m\", \"2h\",\n\"1d\", or a bare number of seconds. `None` (default) = never.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "network": {
           "$ref": "#/$defs/Network",
           "default": "none"
@@ -232,10 +257,6 @@
           "format": "uint64",
           "default": 1024,
           "minimum": 0
-        },
-        "idle_timeout": {
-          "description": "Idle timeout after which a session with zero connected clients and no running exec stops itself. The session's main command does not count as activity; idle is defined by connected clients and running execs. Set only on sessions whose main command is a keeper (detached seats), not on foreground runs. A duration string like \"30m\", \"2h\", \"1d\", or a bare number of seconds. None = never.",
-          "type": ["string", "null"]
         }
       },
       "additionalProperties": false

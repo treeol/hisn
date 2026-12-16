@@ -227,10 +227,15 @@ given, so it can contain secrets that were passed on a command line.
 **Not provided.** hisn is not a VM: the sandbox shares the host kernel, and a
 kernel vulnerability is outside the model. Under `network = "host"` the session
 has the host's network; under `open` it can reach any public address over
-TCP (there is no allowlist yet). It does not limit
-memory or cpu beyond `setrlimit` limits. The journal and the git change report record
-events; they do not prevent them. An egress proxy and cgroup v2 limits are
-planned, not yet scheduled ([roadmap](docs/ROADMAP.md)).
+TCP (there is no allowlist yet). Resource limits are now also available as
+cgroup v2 limits (memory, pids, cpu) via `[limits]` in a profile or
+`--memory`, `--cpus`, and `--pids` on the CLI
+([ADR 0024](docs/adr/0024-session-limits.md)); `setrlimit` limits remain the
+baseline fallback when limits are unconfigured. The journal and the git change report record
+events; they do not prevent them (unless the opt-in `--protect-git`
+tamper protection below is configured). An egress proxy with a hostname
+allowlist and an in-sandbox attach pty remain planned, not yet scheduled
+([roadmap](docs/ROADMAP.md)).
 
 Details: [DESIGN](docs/DESIGN.md), the [ADR index](docs/adr/README.md),
 [SECURITY](SECURITY.md).
@@ -249,7 +254,7 @@ In short:
 
 - `hisn run --name N --detach` prints `<id> <name|-> ready` and exits 0 when
   the session is ready; a failed start exits 125. The control protocol
-  revision (this release: 3, absent on a pre-0.5.0 session) is recorded in
+  revision (current release: 5, absent on a pre-0.5.0 session) is recorded in
   `session.json` as `protocol_revision`.
 - Exit codes: the command's status, `128+N` for signal `N`, `125` for a hisn
   error, `126` not executable, `127` not found.
@@ -260,8 +265,10 @@ In short:
 - The `sessioninfo` control op supplies that live view; observers do not count
   as clients.
 - `hisn journal --json` prints journal records unchanged, one per line.
-- The control socket has 12 operations (8 existing plus `seat-add`,
-  `seat-ls`, `seat-set-role` and `seat-revoke` at protocol revision 3); a
+- The control socket has 16 operations: the original 8, plus `seat-add`,
+  `seat-ls`, `seat-set-role` and `seat-revoke` at protocol revision 3, the
+  detached exec operations `execstatus`, `execoutput` and `execsignal` at
+  revision 4, and `kill` with an incarnation check at revision 5; a
   0.4.3 client works unchanged against this release (six ops are
   byte-identical answers; `sessioninfo` and `inspect` gained additive
   fields).
@@ -274,15 +281,49 @@ In short:
 
 ## Status
 
-The current release is hisn 0.6.1. Release notes, including compatibility and
-known limitations, are in [docs/releases/v0.6.0.md](docs/releases/v0.6.0.md);
-earlier releases are in the [CHANGELOG](CHANGELOG.md).
+The current release is [hisn 0.7.2](docs/releases/v0.7.2.md). Release notes,
+including compatibility and known limitations, are in
+[docs/releases/v0.7.2.md](docs/releases/v0.7.2.md); earlier releases are in
+the [CHANGELOG](CHANGELOG.md).
+
+Key capabilities added in 0.7.x:
+
+- **cgroup v2 limits** (0.7.0, [ADR 0024](docs/adr/0024-session-limits.md)):
+  `[limits]` in a profile or `--memory`, `--cpus` and `--pids` on the CLI
+  (memory, cpu and pids limits in a transient systemd user scope;
+  `--limits-start-timeout` bounds the limits-start handshake). Fail-closed
+  with exit 125 `E_LIMITS_UNAVAILABLE` when the host cannot provide the
+  scope; `setrlimit` limits remain the baseline fallback when limits are
+  unconfigured.
+- **ROCm GPU passthrough** (0.7.1): `[gpu]` in a profile or `--gpu` /
+  `--gpu-node <NODE>` on the CLI (`--gpu-node renderD128`); see the
+  Features note above and
+  [ADR 0025](docs/adr/0025-gpu-passthrough.md).
+- **Standalone SSH key interface and zero-clobber Git signing** (0.7.2):
+  `--ssh-key <SPEC>` (also `--ssh-agent`), `--git-sign`,
+  `--git-user-name` and `--git-user-email` on `hisn run`; signing config
+  is injected via the environment without clobbering `--home-persist` or
+  `.git/config`.
+- **In-sandbox `XDG_RUNTIME_DIR` tmpfs** (0.7.2): every sandbox mounts a
+  per-session tmpfs at `/run/hisn/runtime` and exports
+  `XDG_RUNTIME_DIR=/run/hisn/runtime`.
+- **Scoped runtime root listing and pruning** (0.7.2):
+  `hisn ls --runtime-root <DIR>` restricts listing, `--session` lookup
+  and `--prune`/`--purge` to a single runtime root.
+- **Incarnation-guarded session termination** (0.7.2):
+  `hisn kill` and `hisn stop` accept `--incarnation <INC>` and reject a
+  mismatched session instance fail-closed; `kill` carries the check at
+  protocol revision 5.
+- **Opt-in active `.git` tamper protection** (0.7.3):
+  `--protect-git[=hooks|all]` on the CLI or `mounts.protect_git` in a
+  policy actively blocks in-sandbox changes to `.git` (hooks, and for
+  `all` also `.git/config`), beyond the default git change report.
 
 CI runs the leak suite on Ubuntu 22.04 and 24.04 (x86_64). aarch64 and musl
 targets are checked with clippy and a build only.
 
-Planned, not yet scheduled: an egress proxy, cgroup v2 limits, and a pty
-allocated inside the session for attach ([ROADMAP](docs/ROADMAP.md)).
+Planned, not yet scheduled: an egress proxy with hostname allowlist, and a
+pty allocated inside the session for attach ([ROADMAP](docs/ROADMAP.md)).
 
 ## Development
 

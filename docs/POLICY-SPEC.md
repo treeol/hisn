@@ -25,6 +25,7 @@ ro   = []               # extra read-only binds: "path" or "src:dst" (0.3.3, ADR
 rw   = []               # extra read-write binds (absolute paths, non-recursive)
 mask = []               # extra paths masked inside allowed trees
 strict_masks = false    # fail closed (E_MASK_ABSENT) if a mask under a writable tree is absent
+protect_git = "none"   # "none" | "hooks" | "all" (active .git tamper protection inside cwd)
 grantable_rw = []       # NEW (DESIGN D3): prefixes under which dynamic rw grants are allowed
 
 [env]
@@ -56,6 +57,7 @@ nproc  = 4096
 | `mounts.rw` | list of abs paths | `[]` | each must exist at session start; canonicalised; no symlinked final component accepted |
 | `mounts.mask` | list of abs paths | `[]` | paths that must lie inside another allowed tree; non-existent → skipped with warning under writable trees (or rejected when `strict_masks = true`); also checked against unmasked mount aliases (`R1b`) |
 | `mounts.strict_masks` | bool | `false` | fail closed (`E_MASK_ABSENT`) if any `mounts.mask` path under a writable tree (`cwd`, `mounts.rw`, or persistent `home`) does not exist at session start |
+| `mounts.protect_git` | enum: `"none"` \| `"hooks"` \| `"all"` | `"none"` | active in-sandbox `.git` protection inside `cwd`: `"hooks"` masks `.git/hooks` with an empty `0555` tmpfs (hiding host hooks and preventing hook script creation); `"all"` additionally binds `.git/config` read-only (blocking config file modification and atomic `.git/config.lock` overwrites); symlinks in `.git` are rejected fail-closed; checked against unmasked mount aliases; CLI `--protect-git[=hooks|all]` overrides |
 | `mounts.grantable_rw` | list of abs paths | `[]` | Landlock write prefixes for dynamic rw grants; also bounds `hisn grant --rw` |
 | `env.pass` | list of names | `[]` | `[A-Za-z_][A-Za-z0-9_]*`; cannot name `HOME` (`USER`/`LOGNAME` are accepted but ignored: the computed value wins, 0.2.2) |
 | `env.set` | table name→string | `{}` | wins over `pass`; cannot set `HOME` (`USER`/`LOGNAME` are accepted but overridden by the computed value, 0.2.2) |

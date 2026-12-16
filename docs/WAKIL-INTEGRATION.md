@@ -70,6 +70,8 @@ err := cmd.Run()                // *exec.ExitError.ExitCode() == command's code
   `/run/hisn/runtime` inside the sandbox and sets
   `XDG_RUNTIME_DIR=/run/hisn/runtime` (computed, not overridable), so
   in-sandbox tools can create directories and bind UNIX domain sockets there.
+* **`--ready-fd` EOF readiness signaling (0.7.3):** callers passing a pipe write end as `--ready-fd` observe `"ready\n"` followed immediately by pipe EOF on the read end while the session continues running; no descriptor leak across fork/exec or limits scopes.
+* **Active `.git` tamper protection (`--protect-git`):** for repository sessions, `--protect-git` (defaults to `all`) masks `.git/hooks` and binds `.git/config` read-only in the sandbox, preventing tools or build scripts from injecting malicious git hooks or altering git config while permitting normal in-sandbox git commits and git signing.
 * Cancellation: `ctx` cancel → SIGTERM to `hisn`, which forwards to the
   command's process group; after a grace period `hisn kill --session ID
   --signal KILL`.

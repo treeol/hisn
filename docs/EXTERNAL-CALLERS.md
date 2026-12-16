@@ -74,6 +74,9 @@ hisn stop --session seat-a --json
   `hisn journal` output (not `--json`) is different for two record kinds: a
   `session/stop` line now names the cause, `session stopped (command-exit, exit 3)`,
   and a `session/signal` line is new. `journal --json` records only gain keys.
+- **`--ready-fd <FD>` EOF close (0.7.3):** when `--ready-fd` is passed, hisn writes `"ready\n"` and immediately closes the file descriptor (across foreground, `--detach`, and limits sessions), allowing callers that read the pipe to EOF to observe readiness and EOF promptly while the session remains running.
+- **`--limits-start-timeout <SECS>` (0.7.3):** configurable handshake timeout in seconds (1..=600, default 30) for limits-scoped starts via `systemd-run`.
+- **`--protect-git[=hooks|all]` / `mounts.protect_git` (0.7.3):** opt-in kernel-enforced `.git` tamper protection inside `cwd`: `"hooks"` masks `.git/hooks` with an empty 0555 tmpfs; `"all"` (default when bare `--protect-git` is used) also binds `.git/config` read-only. Symlinks inside `.git` are rejected fail-closed. Missing targets are skipped with a warning or fail closed with `E_MASK_ABSENT` under `mounts.strict_masks = true`.
 
 ## Errors and exit codes
 

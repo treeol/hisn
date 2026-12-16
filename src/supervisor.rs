@@ -295,6 +295,38 @@ pub struct ExecSeat {
     pub exec_id: String,
 }
 
+/// Turnstile-protected spawn gate providing starvation-free acquisition for writers.
+#[derive(Debug, Default)]
+pub struct SpawnGate {
+    turnstile: Mutex<()>,
+    gate: RwLock<()>,
+}
+
+impl SpawnGate {
+    pub fn new() -> Self {
+        Self {
+            turnstile: Mutex::new(()),
+            gate: RwLock::new(()),
+        }
+    }
+
+    pub fn enter_read(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        let _turn = self.turnstile.lock().unwrap_or_else(|e| e.into_inner());
+        self.gate.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn enter_write(
+        &self,
+    ) -> (
+        std::sync::MutexGuard<'_, ()>,
+        std::sync::RwLockWriteGuard<'_, ()>,
+    ) {
+        let turn = self.turnstile.lock().unwrap_or_else(|e| e.into_inner());
+        let gate = self.gate.write().unwrap_or_else(|e| e.into_inner());
+        (turn, gate)
+    }
+}
+
 pub struct Shared {
     uid: u32,
     init_pid: i32,
@@ -325,7 +357,7 @@ pub struct Shared {
     exec_rules: ExecRules,
     /// Spawns hold it shared until the program is inside init's tree; a hard
     /// revoke takes it exclusively before sweeping (DESIGN §14.6, D22).
-    spawn_gate: RwLock<()>,
+    spawn_gate: SpawnGate,
     /// One table for every live exec, keyed by `exec_id` (0.4.3: folded
     /// from the former `live`/`execs`/`exec_info`/`used_pids`/
     /// `recycled_pids` maps, whose five collections duplicated the same
@@ -751,7 +783,7 @@ impl Shared {
     }
 
     /// The spawn gate (used by `services`).
-    pub fn spawn_gate(&self) -> &RwLock<()> {
+    pub fn spawn_gate(&self) -> &SpawnGate {
         &self.spawn_gate
     }
 
@@ -1508,7 +1540,7 @@ impl Shared {
                 // No spawn may be half-way between "sent to the helper" and
                 // "inside init's tree" while we sweep (D22). Poisoning cannot
                 // matter: the guarded value is `()`.
-                let _gate = self.spawn_gate.write().unwrap_or_else(|e| e.into_inner());
+                let _gate = self.spawn_gate.enter_write();
                 self.kill_all_except_init()
                     .map_err(|e| (control::E_INTERNAL.into(), e))?;
                 return Ok(ok(json!({ "guarantee": "hard", "holders": [] })));
@@ -1872,7 +1904,7 @@ impl Shared {
             stdio
         };
         let spawned = {
-            let _gate = self.spawn_gate.read().unwrap_or_else(|e| e.into_inner());
+            let _gate = self.spawn_gate.enter_read();
             self.exec.spawn(&spec, stdio, exec::SPAWN_TIMEOUT)
         };
         let sp = match spawned {
@@ -3837,12 +3869,18 @@ fn run_limits_scoped(
         && let Some(systemctl) = crate::limits::find_systemd_tool("systemctl")
     {
         let unit = format!("hisn-{id}.scope");
-        let _ = std::process::Command::new(&systemctl)
-            .args(["--user", "stop", &unit])
-            .output();
-        let _ = std::process::Command::new(&systemctl)
-            .args(["--user", "reset-failed", &unit])
-            .output();
+        let mut cmd = std::process::Command::new(&systemctl);
+        cmd.args(["--user", "stop", &unit])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let _ = crate::limits::run_command_timeout(cmd, std::time::Duration::from_secs(5));
+        let mut cmd = std::process::Command::new(&systemctl);
+        cmd.args(["--user", "reset-failed", &unit])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let _ = crate::limits::run_command_timeout(cmd, std::time::Duration::from_secs(5));
     }
     // Stale-scope cleanup at the same sites as stale dir cleanup
     // (plan §3): best-effort, never fatal.
@@ -3853,9 +3891,12 @@ fn run_limits_scoped(
     // foreground sessions do not need linger.
     if args.detach
         && let Some(loginctl) = crate::limits::find_systemd_tool("loginctl")
-        && let Ok(o) = std::process::Command::new(&loginctl)
-            .args(["show-user", &uid.to_string(), "-p", "Linger"])
-            .output()
+        && let Ok(o) = {
+            let mut cmd = std::process::Command::new(&loginctl);
+            cmd.args(["show-user", &uid.to_string(), "-p", "Linger"])
+                .stdout(std::process::Stdio::piped());
+            crate::limits::run_command_timeout(cmd, std::time::Duration::from_secs(5))
+        }
         && o.status.success()
         && String::from_utf8_lossy(&o.stdout).trim() == "Linger=no"
     {
@@ -3928,6 +3969,7 @@ fn run_limits_scoped(
         memory: args.memory.clone(),
         cpus: args.cpus,
         pids: args.pids,
+        limits_start_timeout: args.limits_start_timeout,
         gpu: args.gpu,
         gpu_nodes: args.gpu_nodes.clone(),
         // 0.7.0 Gate B2: pass the detach mode through so
@@ -4018,6 +4060,10 @@ fn run_limits_scoped(
         return Err(io::Error::last_os_error()).context("fork limits launcher child");
     }
     if child == 0 {
+        if let Some(rfd) = args.ready_fd {
+            // SAFETY: close caller's ready_fd in child before exec systemd-run so inner supervisor does not inherit it.
+            unsafe { libc::close(rfd) };
+        }
         // Child: exec systemd-run --scope. Close the read end;
         // keep the write end (non-CLOEXEC by design). The lock fd
         // is inherited (no CLOEXEC) so the supervisor holds it;
@@ -4043,13 +4089,11 @@ fn run_limits_scoped(
             // nothing to do. No `mem::forget`, no second close.
             drop(hs_read);
             drop(err_read);
-            // The lock fd and the caller's --ready-fd are kept
-            // open across this close: `lock` is the supervisor's
-            // hold on the per-id lock, `ready_fd` is relayed by
-            // report_ready. The caller's fd digits are also kept
-            // only when >= 3 (close_all_except filters < 3 out
-            // anyway, and the 0-2 reopen below would clobber a
-            // stdio-numbered caller fd).
+            // The lock fd is kept open across this close: `lock`
+            // is the supervisor's hold on the per-id lock. The
+            // caller's --ready-fd was closed above in the child so
+            // the inner supervisor does not inherit it; the parent
+            // launcher relays readiness to it.
             let mut keep: Vec<i32> = vec![
                 hs_write.as_raw_fd(),
                 lock.as_raw_fd(),
@@ -4057,9 +4101,6 @@ fn run_limits_scoped(
             ];
             if let Some(os) = &orig_stderr {
                 keep.push(os.as_raw_fd());
-            }
-            if let Some(rfd) = args.ready_fd.filter(|&r| r >= 3) {
-                keep.push(rfd);
             }
             sys::close_all_except(&keep);
             // SAFETY: fds 0-2 reopened from /dev/null (same as
@@ -4166,7 +4207,7 @@ fn run_limits_scoped(
     // The parent never closes `orig_stderr` early: the `OwnedFd`
     // drops it on every exit path below (the inner supervisor owns
     // its inherited copy).
-    let line = read_line_from(&hs_read);
+    let line = read_line_from(&hs_read, args.limits_start_timeout);
     drop(hs_read);
     let first = line.lines().next().unwrap_or("").trim().to_owned();
     // The user's own --ready-fd (if any) is forwarded on success:
@@ -4177,8 +4218,11 @@ fn run_limits_scoped(
     let ready = first == "ready" || first.starts_with("ready ");
     if ready {
         if let Some(rfd) = args.ready_fd {
-            // SAFETY: plain write on the caller's fd.
-            unsafe { libc::write(rfd, c"ready\n".as_ptr() as *const _, 6) };
+            // SAFETY: plain write on caller's fd and close immediately so reader observes EOF.
+            unsafe {
+                let _ = libc::write(rfd, b"ready\n".as_ptr() as *const _, 6);
+                let _ = libc::close(rfd);
+            }
         }
         // The env file has been consumed by the inner supervisor
         // (it reads --env-file during its startup, before ready).
@@ -4208,6 +4252,10 @@ fn run_limits_scoped(
     }
     if let Some(p) = &env_tmp {
         let _ = std::fs::remove_file(p);
+    }
+    if let Some(rfd) = args.ready_fd {
+        // SAFETY: close caller's ready_fd on failure/timeout so caller observes EOF.
+        unsafe { libc::close(rfd) };
     }
     // Handshake error, or EOF (child exited before ready) — or no
     // line at all (timeout or read error). The launcher KEEPS the
@@ -4263,16 +4311,16 @@ fn run_limits_scoped(
     ))
 }
 
-/// Read one line from `fd` (bounded, 30 s deadline); `""` on
+/// Read one line from `fd` (bounded by `timeout_secs`); `""` on
 /// EOF/error/timeout. The fd stays owned by the caller (we only
 /// read). Gate B2 (second round): the handshake reader used to
 /// block forever — a hung inner start hung the launcher, and
 /// SIGCHLD did not interrupt the read. poll() with a deadline
 /// bounds it.
-fn read_line_from(fd: &OwnedFd) -> String {
+fn read_line_from(fd: &OwnedFd, timeout_secs: u64) -> String {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 512];
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
     loop {
         let now = std::time::Instant::now();
         if now >= deadline {
@@ -4521,6 +4569,10 @@ fn run_detached(
     }
     // Parent: close the write end so the read end sees EOF if the child dies.
     drop(write_fd);
+    if let Some(rfd) = args.ready_fd {
+        // SAFETY: parent drops its copy of ready_fd so only the child holds it.
+        unsafe { libc::close(rfd) };
+    }
     // Read exactly the first line ("ready <id>" or "error ..."): the child may
     // keep the pipe open for its lifetime, so reading to EOF would block.
     let report = {
@@ -5583,6 +5635,7 @@ fn run_session(start: SessionStart<'_>) -> Result<SessionEnd> {
             .map(|fd| fd.try_clone())
             .transpose()
             .context("duplicating session cgroup fd")?,
+        args.ready_fd,
     )?;
     drop(mntns_fd);
 
@@ -6547,6 +6600,7 @@ fn start_namespaces(
 /// forked while still single-threaded. Both namespace fds are consumed
 /// here (moved into the exec helper; the grant helper keeps its own dup
 /// of the mount namespace), so the caller can drop its originals.
+#[allow(clippy::too_many_arguments)]
 fn start_helpers(
     mntns_fd: &OwnedFd,
     exec_ns: NsFds,
@@ -6555,16 +6609,20 @@ fn start_helpers(
     exec_require_scope: bool,
     exec_seccomp: Vec<seccompiler::BpfProgram>,
     cgroup_session: Option<OwnedFd>,
+    ready_fd: Option<i32>,
 ) -> Result<(HelperClient, ExecClient)> {
-    let helper = spawn_helper(mntns_fd)?;
-    let exec_client = spawn_exec_helper(ExecContext {
-        policy: exec_policy,
-        landlock: exec_ll,
-        require_scope: exec_require_scope,
-        seccomp: exec_seccomp,
-        ns: exec_ns,
-        cgroup_session,
-    })?;
+    let helper = spawn_helper(mntns_fd, ready_fd)?;
+    let exec_client = spawn_exec_helper(
+        ExecContext {
+            policy: exec_policy,
+            landlock: exec_ll,
+            require_scope: exec_require_scope,
+            seccomp: exec_seccomp,
+            ns: exec_ns,
+            cgroup_session,
+        },
+        ready_fd,
+    )?;
     Ok((helper, exec_client))
 }
 
@@ -6646,7 +6704,7 @@ fn start_control(a: &mut SessionControlArgs<'_>) -> Result<SessionControl> {
             .take()
             .expect("exec client moved into control"),
         exec_rules: a.exec_rules.take().expect("exec rules moved into control"),
-        spawn_gate: RwLock::new(()),
+        spawn_gate: SpawnGate::new(),
         exec_table: Mutex::new(ExecTable::default()),
         incarnation: a.incarnation.clone(),
         started_epoch_s: epoch_now_s(),
@@ -6892,12 +6950,13 @@ fn report_ready(
     _ssh_agent_expose: &str,
 ) {
     if let Some(fd) = args.ready_fd {
-        // SAFETY: the fd is the caller's; we write to it and do not close it
-        // (the caller owns the lifecycle). Using a borrowed fd, not owned.
-        use std::os::fd::{FromRawFd, IntoRawFd};
-        let f = unsafe { std::fs::File::from_raw_fd(fd) };
-        let _ = std::io::Write::write_all(&mut &f, b"ready\n");
-        let _ = f.into_raw_fd(); // do not close; caller owns it
+        // SAFETY: write "ready\n" to caller's fd and close it immediately
+        // so that a caller waiting for EOF on the pipe unblocks without waiting
+        // for the session to terminate.
+        unsafe {
+            let _ = libc::write(fd, b"ready\n".as_ptr() as *const _, 6);
+            let _ = libc::close(fd);
+        }
     }
 
     // 0.4.1 step 4: a `--detach` child reports readiness through the pipe and
@@ -7054,7 +7113,7 @@ fn bind_socket(path: &Path) -> Result<UnixListener> {
     Ok(l)
 }
 
-fn spawn_helper(mntns: &OwnedFd) -> Result<HelperClient> {
+fn spawn_helper(mntns: &OwnedFd, ready_fd: Option<i32>) -> Result<HelperClient> {
     let (parent_end, child_end) = sys::socketpair()?;
     // SAFETY: single-threaded at this point; the child runs only `helper_serve`.
     let pid = unsafe { libc::fork() };
@@ -7063,6 +7122,11 @@ fn spawn_helper(mntns: &OwnedFd) -> Result<HelperClient> {
     }
     if pid == 0 {
         drop(parent_end);
+        if let Some(rfd) = ready_fd {
+            // SAFETY: close caller's ready_fd in helper child so it does not
+            // hold the ready pipe open for the session's lifetime.
+            unsafe { libc::close(rfd) };
+        }
         let ns = mntns.try_clone().expect("dup mntns fd");
         grant::helper_serve(child_end, ns);
     }
@@ -7071,7 +7135,7 @@ fn spawn_helper(mntns: &OwnedFd) -> Result<HelperClient> {
 }
 
 /// Fork the exec helper `E` (still single-threaded, like the grant helper).
-fn spawn_exec_helper(ctx: ExecContext) -> Result<ExecClient> {
+fn spawn_exec_helper(ctx: ExecContext, ready_fd: Option<i32>) -> Result<ExecClient> {
     let (parent_end, child_end) = sys::socketpair_seqpacket()?;
     let is_open = ctx.policy.network == Network::Open;
     // SAFETY: single-threaded at this point; the child runs only `helper_serve`.
@@ -7081,6 +7145,11 @@ fn spawn_exec_helper(ctx: ExecContext) -> Result<ExecClient> {
     }
     if pid == 0 {
         drop(parent_end);
+        if let Some(rfd) = ready_fd {
+            // SAFETY: close caller's ready_fd in helper child so it does not
+            // hold the ready pipe open for the session's lifetime.
+            unsafe { libc::close(rfd) };
+        }
         exec::helper_serve(child_end, ctx);
     }
     drop(child_end);
@@ -7412,6 +7481,74 @@ pub fn client_request_at(dir: &Path, session_label: &str, req: &Value) -> Result
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ready_fd_writes_line_and_closes_reaching_eof() {
+        use std::io::Read;
+        use std::os::fd::FromRawFd;
+
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: pipe2 writes two descriptors; CLOEXEC so they do not leak.
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let (r, w) = (fds[0], fds[1]);
+        let d = tempfile::tempdir().unwrap();
+        let sdir = SessionDir {
+            id: "test-ready".to_string(),
+            path: d.path().to_path_buf(),
+        };
+        let mut args = test_policy_args(PathBuf::new(), d.path().to_path_buf(), vec![]);
+        args.ready_fd = Some(w);
+        report_ready(&args, None, &sdir, "test-ready", "-");
+        // SAFETY: r is a fresh pipe read end we own; report_ready closed w,
+        // so reading to end reaches EOF immediately with exactly "ready\n".
+        let mut f = unsafe { std::fs::File::from_raw_fd(r) };
+        let mut out = String::new();
+        f.read_to_string(&mut out).unwrap();
+        assert_eq!(out, "ready\n");
+    }
+
+    #[test]
+    fn turnstile_writer_promptly_acquires_under_reader_load() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let gate = std::sync::Arc::new(super::SpawnGate::new());
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let gate = std::sync::Arc::clone(&gate);
+            let stop = std::sync::Arc::clone(&stop);
+            readers.push(std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let _guard = gate.enter_read();
+                    drop(_guard);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }));
+        }
+
+        // Let the readers get into their loop before the writer contends.
+        std::thread::sleep(Duration::from_millis(50));
+
+        let gate_for_writer = std::sync::Arc::clone(&gate);
+        let writer = std::thread::spawn(move || {
+            let start = Instant::now();
+            let _guard = gate_for_writer.enter_write();
+            start.elapsed()
+        });
+
+        let elapsed = writer.join().expect("writer thread panicked");
+        stop.store(true, Ordering::Relaxed);
+        for reader in readers {
+            reader.join().expect("reader thread panicked");
+        }
+
+        assert!(
+            elapsed < Duration::from_millis(1000),
+            "writer took {elapsed:?} to acquire the turnstile gate under reader load"
+        );
+    }
+
     /// 0.7.1 0d: the limits start error contains the
     /// `E_LIMITS_UNAVAILABLE` token exactly once. Exercises the
     /// real error chain: `setup_scope`'s `named()` step error
@@ -8544,6 +8681,7 @@ mod tests {
             memory,
             cpus: None,
             pids: None,
+            limits_start_timeout: 30,
             gpu: false,
             gpu_nodes: vec![],
         };
@@ -8619,6 +8757,7 @@ mod tests {
             memory: None,
             cpus: None,
             pids: None,
+            limits_start_timeout: 30,
             gpu: false,
             gpu_nodes: vec![],
         };
@@ -8661,6 +8800,7 @@ mod tests {
             memory: None,
             cpus: None,
             pids: None,
+            limits_start_timeout: 30,
             gpu: false,
             gpu_nodes: vec![],
         }

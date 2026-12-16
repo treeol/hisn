@@ -88,10 +88,7 @@ pub fn start_in_sandbox_service(
         .collect();
     // Spawn through the exec helper.
     let spawned = {
-        let _gate = shared
-            .spawn_gate()
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let _gate = shared.spawn_gate().enter_read();
         shared.exec().spawn(&spec, stdio, exec::SPAWN_TIMEOUT)
     };
     let sp = spawned.map_err(|e| anyhow!("service {}: spawn: {e}", s.name))?;

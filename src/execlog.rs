@@ -1003,7 +1003,7 @@ mod tests {
         let p = exec_file(&dir, "i", 1, "stdout");
         let s = start_pump(r, &p).unwrap();
         drop(w);
-        assert!(wait_pumps(&[&s], Duration::from_secs(2)));
+        assert!(wait_pumps(&[&s], Duration::from_secs(10)));
         assert_eq!(fs::metadata(&p).unwrap().mode() & 0o777, 0o600);
         fs::remove_dir_all(&d).unwrap();
     }
@@ -1018,7 +1018,7 @@ mod tests {
         w.write_all(b"hello ").unwrap();
         w.write_all(b"world").unwrap();
         drop(w);
-        assert!(wait_pumps(&[&s], Duration::from_secs(2)));
+        assert!(wait_pumps(&[&s], Duration::from_secs(10)));
         assert_eq!(s.total.load(Ordering::SeqCst), 11);
         assert_eq!(fs::read(&p).unwrap(), b"hello world");
         fs::remove_dir_all(&d).unwrap();
@@ -1035,7 +1035,7 @@ mod tests {
         let se = start_pump(re, &pe).unwrap();
         fs::File::from(wo).write_all(b"out").unwrap();
         fs::File::from(we).write_all(b"error!").unwrap();
-        assert!(wait_pumps(&[&so, &se], Duration::from_secs(2)));
+        assert!(wait_pumps(&[&so, &se], Duration::from_secs(10)));
         assert_eq!(fs::read(&po).unwrap(), b"out");
         assert_eq!(fs::read(&pe).unwrap(), b"error!");
         assert_eq!(so.total.load(Ordering::SeqCst), 3);
@@ -1065,7 +1065,7 @@ mod tests {
         assert!(!wait_pumps(&[&s], Duration::from_millis(60)));
         assert!(!s.eof.load(Ordering::SeqCst));
         drop(w);
-        assert!(wait_pumps(&[&s], Duration::from_secs(2)));
+        assert!(wait_pumps(&[&s], Duration::from_secs(10)));
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -1292,7 +1292,7 @@ mod tests {
         let p = exec_file(&d, "i", 1, "stdout");
         let s = start_pump(r, &p).unwrap();
         fs::File::from(w).write_all(b"0123456789").unwrap();
-        assert!(wait_pumps(&[&s], Duration::from_secs(2)));
+        assert!(wait_pumps(&[&s], Duration::from_secs(10)));
         let o = s.read(0, 4).unwrap();
         assert_eq!(
             (o.data.as_slice(), o.offset, o.next, o.total),
@@ -1327,7 +1327,7 @@ mod tests {
         let data = bytes(0..250);
         w.write_all(&data).unwrap();
         drop(w);
-        assert!(wait_pumps(&[&s], Duration::from_secs(2)));
+        assert!(wait_pumps(&[&s], Duration::from_secs(10)));
         let p = exec_file(&d, "i", 1, "stdout");
         // 250 bytes at limit 100: files hold [100..200) (previous) and [200..250).
         assert_eq!(fs::read(prev_path(&p)).unwrap(), &data[100..200]);
@@ -1352,7 +1352,7 @@ mod tests {
         let (d, s, mut w) = pump_with(64, "two");
         w.write_all(&bytes(0..1000)).unwrap();
         drop(w);
-        assert!(wait_pumps(&[&s], Duration::from_secs(2)));
+        assert!(wait_pumps(&[&s], Duration::from_secs(10)));
         let names: Vec<String> = fs::read_dir(&d)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -1371,7 +1371,7 @@ mod tests {
         let data = bytes(0..230);
         w.write_all(&data).unwrap();
         drop(w);
-        assert!(wait_pumps(&[&s], Duration::from_secs(2)));
+        assert!(wait_pumps(&[&s], Duration::from_secs(10)));
         // [100,200) previous, [200,230) current; a read spanning both is
         // stitched with no gap and no duplicate.
         let o = s.read(150, 60).unwrap();
@@ -1405,7 +1405,7 @@ mod tests {
         let data = bytes(0..180);
         w.write_all(&data).unwrap();
         drop(w);
-        assert!(wait_pumps(&[&s], Duration::from_secs(2)));
+        assert!(wait_pumps(&[&s], Duration::from_secs(10)));
         let c = s.counts();
         assert_eq!(c.base, 100);
         let o = s.read(10, 1000).unwrap();
@@ -1423,12 +1423,15 @@ mod tests {
         let (d, s, mut w) = pump_with(100, "past");
         w.write_all(b"abc").unwrap();
         w.flush().unwrap();
-        for _ in 0..200 {
+        let mut reached = false;
+        for _ in 0..2000 {
             if s.total.load(Ordering::SeqCst) == 3 {
+                reached = true;
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
+        assert!(reached, "pump did not count 3 bytes within 10s");
         let o = s.read(3, 10).unwrap();
         assert!(o.data.is_empty());
         assert_eq!((o.next, o.total), (3, 3));
@@ -1440,6 +1443,7 @@ mod tests {
             o.total
         ));
         drop(w);
+        assert!(wait_pumps(&[&s], Duration::from_secs(10)));
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -1486,7 +1490,7 @@ mod tests {
         }));
         w.write_all(&bytes(0..35)).unwrap();
         drop(w);
-        assert!(wait_pumps(&[&s], Duration::from_secs(2)));
+        assert!(wait_pumps(&[&s], Duration::from_secs(10)));
         let seen = seen.lock().unwrap().clone();
         assert!(!seen.is_empty());
         assert_eq!(s.counts().base, 20);

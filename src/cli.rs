@@ -245,6 +245,9 @@ pub struct RunArgs {
     /// `[limits] pids`.
     #[arg(long, value_name = "PIDS")]
     pub pids: Option<u64>,
+    /// Timeout in seconds waiting for a limits-scoped session to start (1..=600, default 30).
+    #[arg(long, value_name = "SECS", default_value = "30")]
+    pub limits_start_timeout: u64,
     /// ROCm GPU passthrough (0.7.1, ADR 0025): expose `/dev/kfd`
     /// and all `/dev/dri/renderD*` nodes to the sandbox. Fail-closed:
     /// a session that cannot expose the GPU does not start (exit
@@ -338,6 +341,24 @@ impl RunArgs {
             .next()
         {
             return Err(first);
+        }
+        if let Some(rfd) = self.ready_fd {
+            if rfd < 3 {
+                return Err("invalid --ready-fd: must be >= 3".to_string());
+            }
+            // SAFETY: fcntl F_GETFD queries the file descriptor table without side effects.
+            let open = unsafe { libc::fcntl(rfd, libc::F_GETFD) >= 0 };
+            if !open {
+                return Err(format!(
+                    "invalid --ready-fd {rfd}: not an open file descriptor"
+                ));
+            }
+        }
+        if !(1..=600).contains(&self.limits_start_timeout) {
+            return Err(format!(
+                "invalid --limits-start-timeout {}: must be between 1 and 600 seconds",
+                self.limits_start_timeout
+            ));
         }
         Ok(())
     }
@@ -915,6 +936,80 @@ mod tests {
         // No limits flags: unchanged behaviour.
         let r = run(&["hisn", "run", "--", "ls"]);
         assert!(r.check_command().is_ok());
+    }
+
+    #[test]
+    fn limits_start_timeout_parses_and_check_command_validates() {
+        let run = |argv: &[&str]| match Cli::try_parse_from(argv).unwrap().command {
+            Command::Run(r) => r,
+            _ => panic!("not run"),
+        };
+
+        // `--limits-start-timeout 30` parses to 30, and 30 is the default.
+        let r = run(&["hisn", "run", "--limits-start-timeout", "30", "--", "ls"]);
+        assert_eq!(r.limits_start_timeout, 30);
+        let r = run(&["hisn", "run", "--", "ls"]);
+        assert_eq!(r.limits_start_timeout, 30);
+
+        for secs in [0, 601] {
+            let mut r = run(&["hisn", "run", "--", "ls"]);
+            r.limits_start_timeout = secs;
+            let e = r.check_command().unwrap_err();
+            assert!(
+                e.contains(&format!(
+                    "invalid --limits-start-timeout {secs}: must be between 1 and 600 seconds"
+                )),
+                "{e}"
+            );
+        }
+        for secs in [1, 30, 600] {
+            let mut r = run(&["hisn", "run", "--", "ls"]);
+            r.limits_start_timeout = secs;
+            assert!(r.check_command().is_ok(), "{secs}");
+        }
+    }
+
+    #[test]
+    fn ready_fd_check_command_validates() {
+        let run = |argv: &[&str]| match Cli::try_parse_from(argv).unwrap().command {
+            Command::Run(r) => r,
+            _ => panic!("not run"),
+        };
+
+        for fd in [0, 1, 2, -1] {
+            let mut r = run(&["hisn", "run", "--", "ls"]);
+            r.ready_fd = Some(fd);
+            let e = r.check_command().unwrap_err();
+            assert!(e.contains("invalid --ready-fd"), "{fd}: {e}");
+        }
+
+        // An open pipe descriptor >= 3 is accepted...
+        let mut fds = [-1, -1];
+        // SAFETY: `fds` points to two valid i32 slots for pipe(2) to fill.
+        let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+        assert_eq!(rc, 0, "pipe failed");
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+        assert!(read_fd >= 3 && write_fd >= 3, "fds: {fds:?}");
+        let mut r = run(&["hisn", "run", "--", "ls"]);
+        r.ready_fd = Some(write_fd);
+        assert!(r.check_command().is_ok());
+
+        // ...but once closed it is rejected, as is a never-open descriptor.
+        // SAFETY: `write_fd` is an open descriptor owned by this test.
+        unsafe { libc::close(write_fd) };
+        let e = r.check_command().unwrap_err();
+        assert!(
+            e.contains(&format!(
+                "invalid --ready-fd {write_fd}: not an open file descriptor"
+            )),
+            "{e}"
+        );
+        let mut r = run(&["hisn", "run", "--", "ls"]);
+        r.ready_fd = Some(1_000_000);
+        assert!(r.check_command().unwrap_err().contains("not an open"));
+
+        // SAFETY: `read_fd` is an open descriptor owned by this test.
+        unsafe { libc::close(read_fd) };
     }
 
     #[test]

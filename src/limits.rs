@@ -338,6 +338,63 @@ pub fn parse_hisn_units(output: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Run an external command bounded by a timeout. Drains piped stdout and stderr
+/// concurrently on helper threads so output larger than the kernel pipe buffer
+/// cannot deadlock. If the child does not exit before the timeout expires, it is
+/// killed with SIGKILL and reaped via wait() so no zombie or hung subprocess leaks.
+pub fn run_command_timeout(
+    mut cmd: std::process::Command,
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    let mut child = cmd.spawn()?;
+    let stdout_handle = child.stdout.take().map(|mut out| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut out, &mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut err, &mut buf);
+            buf
+        })
+    });
+
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait()? {
+            Some(status) => {
+                let stdout = stdout_handle
+                    .map(|h| h.join().unwrap_or_default())
+                    .unwrap_or_default();
+                let stderr = stderr_handle
+                    .map(|h| h.join().unwrap_or_default())
+                    .unwrap_or_default();
+                return Ok(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            None => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.map(|h| h.join());
+                    let _ = stderr_handle.map(|h| h.join());
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "command execution timed out",
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+}
+
 /// Stop a scope whose start failed (launcher handshake timeout
 /// or error): the transient scope dies when its cgroup empties,
 /// but a live inner supervisor keeps it populated — so kill the
@@ -346,12 +403,18 @@ pub fn cleanup_failed_start(unit: &str) {
     let Some(systemctl) = find_systemd_tool("systemctl") else {
         return;
     };
-    let _ = std::process::Command::new(&systemctl)
-        .args(["--user", "stop", unit])
-        .output();
-    let _ = std::process::Command::new(&systemctl)
-        .args(["--user", "reset-failed", unit])
-        .output();
+    let mut cmd = std::process::Command::new(&systemctl);
+    cmd.args(["--user", "stop", unit])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let _ = run_command_timeout(cmd, std::time::Duration::from_secs(5));
+    let mut cmd = std::process::Command::new(&systemctl);
+    cmd.args(["--user", "reset-failed", unit])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let _ = run_command_timeout(cmd, std::time::Duration::from_secs(5));
 }
 
 /// Stale-scope cleanup (plan §3, corrected gate). Lists
@@ -376,19 +439,13 @@ pub fn cleanup_stale(roots: &[PathBuf], uid: u32) {
     // Timeout every systemctl call: a hung user manager must not
     // block ls --prune (and never ls --json, which no longer
     // calls this). 5 s, then skip with a logged reason.
-    let (tx, rx) = std::sync::mpsc::channel();
-    let systemctl_clone = systemctl.clone();
-    let _thread = std::thread::spawn(move || {
-        let out = std::process::Command::new(&systemctl_clone)
-            .args(["--user", "list-units", "hisn-*.scope", "--no-legend"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .output();
-        let _ = tx.send(out);
-    });
-    let out = match rx.recv_timeout(std::time::Duration::from_secs(5)) {
-        Ok(Ok(o)) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
+    let mut cmd = std::process::Command::new(&systemctl);
+    cmd.args(["--user", "list-units", "hisn-*.scope", "--no-legend"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let out = match run_command_timeout(cmd, std::time::Duration::from_secs(5)) {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
         _ => {
             tracing::info!("cleanup_stale: systemctl list-units timed out or failed; skipped");
             return;
@@ -497,27 +554,31 @@ pub fn cleanup_stale(roots: &[PathBuf], uid: u32) {
         }
         tracing::info!("stale limits scope {unit}: stopping");
         // Timeout the stop call: a hung user manager must not
-        // block cleanup indefinitely.
-        let (tx, rx) = std::sync::mpsc::channel();
-        let systemctl_clone = systemctl.clone();
-        let unit_clone = unit.clone();
-        let _thread = std::thread::spawn(move || {
-            let _ = tx.send(
-                std::process::Command::new(&systemctl_clone)
-                    .args(["--user", "stop", &unit_clone])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .output(),
-            );
-        });
-        let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
-        let _ = std::process::Command::new(&systemctl)
-            .args(["--user", "reset-failed", &unit])
+        // block cleanup indefinitely. On timeout, break to avoid
+        // compounding timeouts when the user manager bus is wedged.
+        let mut cmd = std::process::Command::new(&systemctl);
+        cmd.args(["--user", "stop", &unit])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output();
+            .stderr(std::process::Stdio::null());
+        match run_command_timeout(cmd, std::time::Duration::from_secs(5)) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                tracing::warn!(
+                    "cleanup_stale: systemctl stop {unit} timed out; skipping remaining cleanup"
+                );
+                break;
+            }
+            Err(e) => {
+                tracing::warn!("cleanup_stale: systemctl stop {unit} failed: {e}");
+            }
+        }
+        let mut cmd = std::process::Command::new(&systemctl);
+        cmd.args(["--user", "reset-failed", &unit])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let _ = run_command_timeout(cmd, std::time::Duration::from_secs(5));
         // Leftover session/supervisor dirs: rmdir when empty.
         let _ = std::fs::remove_dir(scope_dir.join("session"));
         let _ = std::fs::remove_dir(sup);
@@ -550,21 +611,13 @@ pub fn scope_staleness(unit_active: bool, sup_empty: bool, no_live_dir: bool) ->
 
 fn is_unit_active(systemctl: &Path, unit: &str) -> bool {
     // Timeout: a hung user manager must not block cleanup.
-    let (tx, rx) = std::sync::mpsc::channel();
-    let systemctl_clone = systemctl.to_path_buf();
-    let unit_clone = unit.to_string();
-    let _thread = std::thread::spawn(move || {
-        let _ = tx.send(
-            std::process::Command::new(&systemctl_clone)
-                .args(["--user", "is-active", &unit_clone])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .output(),
-        );
-    });
-    match rx.recv_timeout(std::time::Duration::from_secs(5)) {
-        Ok(Ok(o)) => o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "active",
+    let mut cmd = std::process::Command::new(systemctl);
+    cmd.args(["--user", "is-active", unit])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    match run_command_timeout(cmd, std::time::Duration::from_secs(5)) {
+        Ok(o) => o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "active",
         _ => false, // timeout or error → assume not active (safe: skip, never stop)
     }
 }
@@ -573,27 +626,19 @@ fn is_unit_active(systemctl: &Path, unit: &str) -> bool {
 /// boot, timezone-free) against `CLOCK_MONOTONIC`.
 fn unit_older_than_monotonic(systemctl: &Path, unit: &str, grace_secs: u64) -> bool {
     // Timeout: a hung user manager must not block cleanup.
-    let (tx, rx) = std::sync::mpsc::channel();
-    let systemctl_clone = systemctl.to_path_buf();
-    let unit_clone = unit.to_string();
-    let _thread = std::thread::spawn(move || {
-        let _ = tx.send(
-            std::process::Command::new(&systemctl_clone)
-                .args([
-                    "--user",
-                    "show",
-                    &unit_clone,
-                    "-p",
-                    "ActiveEnterTimestampMonotonic",
-                ])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .output(),
-        );
-    });
-    let out = match rx.recv_timeout(std::time::Duration::from_secs(5)) {
-        Ok(Ok(o)) => o,
+    let mut cmd = std::process::Command::new(systemctl);
+    cmd.args([
+        "--user",
+        "show",
+        unit,
+        "-p",
+        "ActiveEnterTimestampMonotonic",
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null());
+    let out = match run_command_timeout(cmd, std::time::Duration::from_secs(5)) {
+        Ok(o) => o,
         _ => return false,
     };
     if !out.status.success() {
@@ -1745,6 +1790,32 @@ mod tests {
         assert!(scope_staleness(false, true, false)); // inactive + empty: stale (inactive branch ignores the dir)
         assert!(scope_staleness(true, true, true)); // crash-recovery shape
         assert!(!scope_staleness(true, true, false)); // live dir: supervisor alive
+    }
+
+    #[test]
+    fn run_command_timeout_kills_and_reaps_on_timeout() {
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("60");
+        let res = run_command_timeout(cmd, std::time::Duration::from_millis(50));
+        assert!(res.is_err());
+        assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        // A fast command succeeds within a generous timeout.
+        let cmd = std::process::Command::new("true");
+        let res = run_command_timeout(cmd, std::time::Duration::from_secs(5));
+        assert!(res.is_ok());
+    }
+
+    #[test]
+    fn run_command_timeout_drains_large_output_without_deadlock() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "head -c 262144 /dev/zero"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let output = run_command_timeout(cmd, std::time::Duration::from_secs(5))
+            .expect("command producing 256 KiB of output should finish without deadlock");
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), 262144);
     }
 
     #[test]
